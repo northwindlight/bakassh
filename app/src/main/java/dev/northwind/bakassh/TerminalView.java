@@ -6,6 +6,7 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.os.Trace;
 import android.util.Log;
 import android.view.View;
 
@@ -1060,6 +1061,7 @@ public class TerminalView extends View {
             canvas.drawColor(defaultBg);
             return;
         }
+        Trace.beginSection("bakaSSH.onDraw");
         try {
             if (selActive && selectionSnapshot != null) {
                 canvas.drawBitmap(selectionSnapshot, 0f, 0f, null);
@@ -1087,12 +1089,19 @@ public class TerminalView extends View {
             if (renderErrors == 1) {
                 for (int i = 0; i < slotCount; i++) slotValid[i] = false;
             }
+        } finally {
+            Trace.endSection();
         }
     }
 
     private void drawFrame(Canvas canvas) {
         synchronized (NativeTerm.class) {
-            drawFrameLocked(canvas);
+            Trace.beginSection("bakaSSH.drawFrameLocked");
+            try {
+                drawFrameLocked(canvas);
+            } finally {
+                Trace.endSection();
+            }
         }
     }
 
@@ -1101,9 +1110,14 @@ public class TerminalView extends View {
         ensureRowBuf();
 
         // 1) 搬运：只改映射
-        if (moveOps.length < 8) moveOps = new int[8 * 128];
-        int nm = NativeTerm.takeMoveOps(handle, moveOps);
-        for (int i = 0; i < nm; i++) applyMove(moveOps, i * 8);
+        Trace.beginSection("bakaSSH.applyMove");
+        try {
+            if (moveOps.length < 8) moveOps = new int[8 * 128];
+            int nm = NativeTerm.takeMoveOps(handle, moveOps);
+            for (int i = 0; i < nm; i++) applyMove(moveOps, i * 8);
+        } finally {
+            Trace.endSection();
+        }
 
         // 2) 脏行 → 槽位失效
         if (damageRows.length < rows) damageRows = new int[rows * 2];
@@ -1120,19 +1134,24 @@ public class TerminalView extends View {
         // 3) 只重光栅化失效的槽位
         long r0 = System.nanoTime();
         int rasterized = 0;
-        for (int r = 0; r < rows; r++) {
-            int s = screenToSlot[r];
-            if (s < 0) {
-                s = allocSlot();
-                if (s < 0) continue;
-                screenToSlot[r] = s;
-                slotValid[s] = false;
+        Trace.beginSection("bakaSSH.rasterizeRows");
+        try {
+            for (int r = 0; r < rows; r++) {
+                int s = screenToSlot[r];
+                if (s < 0) {
+                    s = allocSlot();
+                    if (s < 0) continue;
+                    screenToSlot[r] = s;
+                    slotValid[s] = false;
+                }
+                if (!slotValid[s]) {
+                    rasterizeRow(r, s);
+                    slotValid[s] = true;
+                    rasterized++;
+                }
             }
-            if (!slotValid[s]) {
-                rasterizeRow(r, s);
-                slotValid[s] = true;
-                rasterized++;
-            }
+        } finally {
+            Trace.endSection();
         }
         long rNs = System.nanoTime() - r0;
         rasterizedRows += rasterized;

@@ -18,6 +18,7 @@ public final class NativeTerm {
     /** 网格最小 2 列：libvterm 写全宽字符后要推进一列写尾随占位，1 列会越界 panic。 */
     public static final int MIN_COLS = 2;
     public static final int MAX_ROWS = 512;
+    static final int INPUT_CHUNK_SIZE = 16 * 1024;
     private static final byte[] outputBuffer = new byte[8192];
 
     /* libvterm is not thread safe. Composite operations (frame snapshots and
@@ -27,12 +28,20 @@ public final class NativeTerm {
     public static synchronized native void destroy(long h);
 
     /** 喂原始字节（SSH 通道收到的就是它）。返回后事件已可取。 */
-    public static synchronized native void pushBytes(long h, byte[] data, int len);
+    public static synchronized void pushBytes(long h, byte[] data, int len) {
+        pushBytesRange(h, data, 0, len);
+    }
+
+    private static native void pushBytesRange(long h, byte[] data, int offset, int len);
 
     /** Queries must be answered when received, before the remote program times
      * out and returns to its shell. The sink queues bytes for the SSH writer. */
     public static synchronized void receive(long h, byte[] data, int len, Consumer<byte[]> sink) {
-        pushBytes(h, data, len);
+        receive(h, data, 0, len, sink);
+    }
+
+    static synchronized void receive(long h, byte[] data, int offset, int len, Consumer<byte[]> sink) {
+        pushBytesRange(h, data, offset, len);
         drainOutput(h, sink);
     }
 

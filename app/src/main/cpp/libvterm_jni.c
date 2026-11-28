@@ -366,15 +366,23 @@ Java_dev_northwind_bakassh_NativeTerm_destroy(JNIEnv *env, jclass clazz, jlong h
 }
 
 JNIEXPORT void JNICALL
-Java_dev_northwind_bakassh_NativeTerm_pushBytes(JNIEnv *env, jclass clazz, jlong h, jbyteArray data, jint len) {
+Java_dev_northwind_bakassh_NativeTerm_pushBytesRange(JNIEnv *env, jclass clazz, jlong h, jbyteArray data,
+                                                  jint offset, jint len) {
     (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
-    if (!t || !data || len <= 0) return;
-    if (len > (*env)->GetArrayLength(env, data)) len = (*env)->GetArrayLength(env, data);
-    jbyte *buf = (*env)->GetByteArrayElements(env, data, NULL);
-    if (!buf) return;
-    vterm_input_write(t->vt, (const char *) buf, (size_t) len);
-    (*env)->ReleaseByteArrayElements(env, data, buf, JNI_ABORT);
+    if (!t || !data || offset < 0 || len <= 0) return;
+    jsize size = (*env)->GetArrayLength(env, data);
+    if (offset >= size) return;
+    if (len > size - offset) len = size - offset;
+    jbyte buf[16 * 1024];
+    while (len > 0) {
+        jint count = len < (jint) sizeof(buf) ? len : (jint) sizeof(buf);
+        (*env)->GetByteArrayRegion(env, data, offset, count, buf);
+        if ((*env)->ExceptionCheck(env)) return;
+        vterm_input_write(t->vt, (const char *) buf, (size_t) count);
+        offset += count;
+        len -= count;
+    }
     /* 把累积的搬运/脏区事件交出来 */
     vterm_screen_flush_damage(t->screen);
 }

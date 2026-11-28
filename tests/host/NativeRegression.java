@@ -253,6 +253,30 @@ public final class NativeRegression {
             if (cells[0] != 'p' || cells[5] != 'l') throw new AssertionError("reset retained an incomplete UTF-8 codepoint");
         } finally { NativeTerm.destroy(h); }
     }
+    private static void rangedInput() {
+        int boundary = NativeTerm.INPUT_CHUNK_SIZE;
+        byte[] query = "\033[H\033[6n".getBytes(StandardCharsets.UTF_8);
+        byte[] text = "中Z".getBytes(StandardCharsets.UTF_8);
+        byte[] input = new byte[boundary + text.length - 2];
+        Arrays.fill(input, (byte) ' ');
+        int splitText = boundary - 2;
+        System.arraycopy(query, 0, input, splitText - query.length, query.length);
+        System.arraycopy(text, 0, input, splitText, text.length);
+        long h = NativeTerm.create(20, 4);
+        try {
+            StringBuilder replies = new StringBuilder();
+            NativeTerm.receive(h, input, 0, boundary,
+                    bytes -> replies.append(new String(bytes, StandardCharsets.UTF_8)));
+            if (!"\033[1;1R".contentEquals(replies)) throw new AssertionError("DSR reply delayed or malformed");
+            NativeTerm.receive(h, input, boundary, input.length - boundary,
+                    bytes -> replies.append(new String(bytes, StandardCharsets.UTF_8)));
+            int[] cells = row(h, 0, 20);
+            if (cells[0] != '中' || cells[4] != 2 || cells[10] != 'Z' || !"\033[1;1R".contentEquals(replies))
+                throw new AssertionError("split UTF-8 bytes or reply order changed with ranged input");
+        } finally {
+            NativeTerm.destroy(h);
+        }
+    }
     private static int failures;
     public static void main(String[] args) {
         run("dirty row follows scrolling", () -> scrolling(1, 256));
@@ -269,6 +293,7 @@ public final class NativeRegression {
         run("CJK overlap stays coherent across 200 scroll frames", NativeRegression::overwriteWideOverlapDuringScroll);
         run("UTF-8 CJK/emoji survives every packet split and DEC charset changes", NativeRegression::utf8PacketBoundaries);
         run("terminal reset discards incomplete UTF-8 decoder state", NativeRegression::utf8Reset);
+        run("ranged SSH input preserves UTF-8 and immediate query replies", NativeRegression::rangedInput);
         if (failures != 0) throw new AssertionError(failures + " regression(s)");
     }
 }

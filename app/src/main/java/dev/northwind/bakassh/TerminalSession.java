@@ -70,9 +70,14 @@ final class TerminalSession implements AutoCloseable {
                 transport.connect(host, port, user, authType, keyPath, passphrase, password,
                         c, r, new SshTransport.Listener() {
                             @Override public void onBytes(byte[] bytes, int len) {
-                                synchronized (NativeTerm.class) {
-                                    if (handle == 0 || !isActive()) return;
-                                    NativeTerm.receive(handle, bytes, len, TerminalSession.this::queueBytes);
+                                for (int offset = 0; offset < len; ) {
+                                    int count = Math.min(NativeTerm.INPUT_CHUNK_SIZE, len - offset);
+                                    synchronized (NativeTerm.class) {
+                                        if (handle == 0 || !isActive()) return;
+                                        NativeTerm.receive(handle, bytes, offset, count,
+                                                TerminalSession.this::queueBytes);
+                                    }
+                                    offset += count;
                                 }
                                 listener.onData(TerminalSession.this);
                             }
