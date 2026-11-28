@@ -42,13 +42,17 @@
             android:paddingStart="24dp"
             android:paddingEnd="24dp"
             android:paddingBottom="32dp">
-            <ImageView
+            <ImageButton
+                android:id="@+id/about_mascot"
                 android:layout_width="96dp"
                 android:layout_height="96dp"
                 android:layout_gravity="center_horizontal"
                 android:layout_marginTop="24dp"
-                android:src="@mipmap/ic_launcher"
-                android:contentDescription="@null" />
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:padding="4dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/baka_egg"
+                android:contentDescription="@string/about_mascot_action" />
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"

@@ -46,3 +46,9 @@ bcprov-jdk18on 1.79 用于 JSch 在 Android 上的 Ed25519 签名与密钥派生
 
 - JSch 0.2.26（mwiede 分支）采用 BSD 风格许可，许可正文随 APK 一并保存在 `assets/licenses/jsch.txt`。
 - net.i2p.crypto:eddsa 0.3.0 采用 CC0 1.0，许可正文见 `assets/licenses/eddsa.txt`。
+
+## 关于页彩蛋音效
+
+`baka_egg.ogg` 使用 Open JTalk 的 Nitech JP ATR503 M001 音色合成，并经过变速和剪辑。
+该音色由名古屋工业大学与东京工业大学提供，采用 [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)。
+音色来源为 [Open JTalk](https://open-jtalk.sourceforge.net/)。

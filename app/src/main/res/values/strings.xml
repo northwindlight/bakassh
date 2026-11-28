@@ -91,6 +91,7 @@
     <string name="about_title">关于 bakaSSH</string>
     <string name="about_tagline">Android 上的 SSH 终端，代码由 AI 编写。</string>
     <string name="about_version">版本 %1$s</string>
+    <string name="about_mascot_action">琪露诺彩蛋，播放 baka</string>
     <string name="about_links">链接</string>
     <string name="about_author">作者</string>
     <string name="about_author_url" translatable="false">https://github.com/northwindlight</string>

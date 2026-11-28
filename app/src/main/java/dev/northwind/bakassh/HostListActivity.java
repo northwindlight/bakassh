@@ -6,6 +6,8 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
+import android.media.AudioAttributes;
+import android.media.SoundPool;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
@@ -873,6 +875,19 @@ public class HostListActivity extends AppCompatActivity {
         root.findViewById(R.id.about_releases).setOnClickListener(v -> openLink(getString(R.string.about_releases_url)));
         root.findViewById(R.id.about_licenses).setOnClickListener(v -> openLink(getString(R.string.about_licenses_url)));
         root.findViewById(R.id.about_privacy).setOnClickListener(v -> showPrivacyPolicy());
+        View mascot = root.findViewById(R.id.about_mascot);
+        SoundPool sound = new SoundPool.Builder()
+                .setMaxStreams(1)
+                .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build())
+                .build();
+        mascot.setEnabled(false);
+        sound.setOnLoadCompleteListener((pool, sample, status) -> mascot.setEnabled(status == 0));
+        int sample = sound.load(this, R.raw.baka_egg, 1);
+        mascot.setOnClickListener(v -> sound.play(sample, 0.85f, 0.85f, 1, 0, 1f));
+        dialog.setOnDismissListener(d -> sound.release());
         showPage(dialog);
     }
 
