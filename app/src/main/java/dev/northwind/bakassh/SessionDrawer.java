@@ -28,6 +28,7 @@ final class SessionDrawer {
     private final Context context;
     private final LinearLayout list;
     private final TextView title;
+    private final View closeAll;
     private final Map<String, TextView> labels = new HashMap<>();
     private List<TerminalSession> sessions = java.util.Collections.emptyList();
     private String selected;
@@ -36,6 +37,7 @@ final class SessionDrawer {
         context = drawer.getContext();
         list = drawer.findViewById(R.id.session_drawer_list);
         title = drawer.findViewById(R.id.session_drawer_title);
+        closeAll = drawer.findViewById(R.id.btn_close_all_sessions);
     }
 
     int indexOf(String id) {
@@ -160,6 +162,8 @@ final class SessionDrawer {
         sessions = service.sessions();
         selected = current == null ? null : current.id;
         title.setText("会话 · " + sessions.size());
+        closeAll.setVisibility(sessions.isEmpty() ? View.GONE : View.VISIBLE);
+        closeAll.setOnClickListener(v -> SessionSwitcher.confirmCloseAll(context, service));
         list.removeAllViews();
         labels.clear();
         for (int i = 0; i < sessions.size(); i++) {

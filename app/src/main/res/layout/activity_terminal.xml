@@ -278,6 +278,13 @@
             android:text="新建连接"
             app:icon="@drawable/ic_add" />
         <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_close_all_sessions"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:text="@string/sessions_close_all"
+            android:visibility="gone" />
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_edit_extra_keys"
             style="@style/Widget.Material3.Button.TextButton"
             android:layout_width="match_parent"

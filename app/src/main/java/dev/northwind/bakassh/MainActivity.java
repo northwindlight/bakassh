@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.os.Build;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.InputType;
@@ -160,11 +161,13 @@ public class MainActivity extends AppCompatActivity {
         sessionDrawer = new SessionDrawer(findViewById(R.id.session_drawer));
         final View terminalRoot = drawer;
         ViewCompat.setOnApplyWindowInsetsListener(terminalRoot, (v, insets) -> {
-            androidx.core.graphics.Insets cutout =
-                    insets.getInsets(WindowInsetsCompat.Type.displayCutout());
-            androidx.core.graphics.Insets nav =
-                    insets.getInsets(WindowInsetsCompat.Type.navigationBars());
-            v.setPadding(cutout.left, cutout.top, cutout.right, nav.bottom);
+            int types = WindowInsetsCompat.Type.displayCutout() | WindowInsetsCompat.Type.navigationBars()
+                    | WindowInsetsCompat.Type.captionBar();
+            if (Build.VERSION.SDK_INT >= 35 && getApplicationInfo().targetSdkVersion >= 35) {
+                types |= WindowInsetsCompat.Type.ime();
+            }
+            androidx.core.graphics.Insets padding = insets.getInsets(types);
+            v.setPadding(padding.left, padding.top, padding.right, padding.bottom);
             return insets;
         });
 
@@ -696,15 +699,16 @@ public class MainActivity extends AppCompatActivity {
     }
 
     @Override protected void onPause() {
+        resumed = false;
+        view.setGridListener(null);
+        input.removeCallbacks(showKeyboard);
         stopKeyRepeats();
         super.onPause();
     }
 
     @Override protected void onStop() {
-        resumed = false;
         dismissHostKeyPrompt();
         if (service != null) service.removeListener(sessionListener);
-        input.removeCallbacks(showKeyboard);
         super.onStop();
     }
 
@@ -873,7 +877,7 @@ public class MainActivity extends AppCompatActivity {
         attachingSession = false;
         handle = next.handle();
         view.attachSession(handle);
-        next.resize(view.getCols(), view.getRows());
+        if (resumed) next.resize(view.getCols(), view.getRows());
         ctrlOn = altOn = shiftOn = false;
         updateModifierButtonState(ctrlButton, "CTRL", false);
         updateModifierButtonState(altButton, "ALT", false);

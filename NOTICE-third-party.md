@@ -41,3 +41,8 @@ sshterm 中的第三方代码归属
 bcprov-jdk18on 1.79 用于 JSch 在 Android 上的 Ed25519 签名与密钥派生。
 采用 MIT 许可证；版权及许可全文随 APK / 源码一并保留在
 `app/src/main/assets/licenses/bouncycastle.txt`，内容来自依赖本身的 `org.bouncycastle.LICENSE`。
+
+## JSch 与 EdDSA
+
+- JSch 0.2.26（mwiede 分支）采用 BSD 风格许可，许可正文随 APK 一并保存在 `assets/licenses/jsch.txt`。
+- net.i2p.crypto:eddsa 0.3.0 采用 CC0 1.0，许可正文见 `assets/licenses/eddsa.txt`。

@@ -225,8 +225,7 @@ public class HostListActivity extends AppCompatActivity {
     private void updateActiveSessions() {
         SessionService service = SessionService.current();
         int count = service == null ? 0 : service.sessions().size();
-        int running = 0;
-        if (service != null) for (TerminalSession session : service.sessions()) if (session.isActive()) running++;
+        int running = service == null ? 0 : service.activeCount();
         activeSessions.setVisibility(count == 0 ? View.GONE : View.VISIBLE);
         // 已结束的会话仍保留最后画面，但不能算作“正在运行”。
         String label = running > 0 ? getString(R.string.sessions_running, running) : getString(R.string.sessions_ended, count);
@@ -873,7 +872,25 @@ public class HostListActivity extends AppCompatActivity {
         root.findViewById(R.id.about_source).setOnClickListener(v -> openLink(getString(R.string.about_source_url)));
         root.findViewById(R.id.about_releases).setOnClickListener(v -> openLink(getString(R.string.about_releases_url)));
         root.findViewById(R.id.about_licenses).setOnClickListener(v -> openLink(getString(R.string.about_licenses_url)));
+        root.findViewById(R.id.about_privacy).setOnClickListener(v -> showPrivacyPolicy());
         showPage(dialog);
+    }
+
+    private void showPrivacyPolicy() {
+        String text;
+        try (java.util.Scanner reader = new java.util.Scanner(getResources()
+                .openRawResource(R.raw.privacypolicy), "UTF-8").useDelimiter("\\A")) {
+            text = reader.next();
+        }
+        MaterialAlertDialogBuilder dialog = new MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.about_privacy)
+                .setMessage(text)
+                .setPositiveButton(android.R.string.ok, null);
+        String privacyUrl = getString(R.string.privacy_policy_url);
+        if (!privacyUrl.isEmpty()) {
+            dialog.setNeutralButton(R.string.privacy_open_website, (d, w) -> openLink(privacyUrl));
+        }
+        dialog.show();
     }
 
     private void openLink(String url) {

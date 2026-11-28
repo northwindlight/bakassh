@@ -38,8 +38,6 @@ jobs:
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$sdkmanager" --licenses > /dev/null || true
           "$sdkmanager" "platforms;android-34" "build-tools;34.0.0" "ndk;$NDK_VERSION" > /dev/null
-          # 树莓派构建用系统 aapt2；CI 使用 Maven 上的官方 aapt2。
-          sed -i '/aapt2FromMavenOverride/d' gradle.properties
 
       - uses: gradle/actions/setup-gradle@v4
         with:

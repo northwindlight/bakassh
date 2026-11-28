@@ -2,25 +2,23 @@ plugins {
     id 'com.android.application'
 }
 
+def storeBuild = providers.gradleProperty('storeBuild').isPresent()
+def privacyPolicyUrl = providers.gradleProperty('privacyPolicyUrl').getOrElse('').trim()
+
 android {
     namespace 'dev.northwind.bakassh'
-    compileSdk 34
+    compileSdk (storeBuild ? 36 : 34)
     ndkVersion "29.0.14206865"
 
     defaultConfig {
         applicationId "dev.northwind.bakassh"
         testInstrumentationRunner "dev.northwind.bakassh.ZoomInstrumentation"
         minSdk 24
-        /*
-         * targetSdk 28 → 34：28（Android 9）会被系统和 Play Protect 判定为
-         * "专为旧版 Android 打造"并弹拦截提示。
-         * 34：activity/service 显式 exported；SSH 使用 specialUse 前台服务，
-         * 通知权限按需询问，PendingIntent 使用 immutable。
-         * 停在 34（不上 35）：rpi5 上可用的 aapt2（AOSP 14）只支持到 34，且 35 会强制 edge-to-edge。
-         */
-        targetSdk 34
-        versionCode 18
-        versionName "0.4.8"
+        // 树莓派的系统 aapt2 只能读取 API 34 的资源。商店包使用官方工具链。
+        targetSdk (storeBuild ? 36 : 34)
+        versionCode 20
+        versionName '0.5.0'
+        resValue 'string', 'privacy_policy_url', privacyPolicyUrl
         ndk {
             abiFilters 'arm64-v8a'
             // CI 模拟器截图与回归：-PemulatorAbi 额外打包 x86_64；发布包仍只含 arm64-v8a。
@@ -52,8 +50,8 @@ android {
         }
         release {
             minifyEnabled false
-            // Preserve the signing identity used by existing local installations.
-            signingConfig signingConfigs.debug
+            // 旧渠道保留已有签名。商店构建产出供发行方签名的 APK 和 AAB。
+            if (!storeBuild) signingConfig signingConfigs.debug
         }
     }
 
@@ -70,6 +68,7 @@ android {
 
     sourceSets {
         androidTest.java.srcDir rootProject.file('benchmarks/shared')
+        if (storeBuild) release.manifest.srcFile 'src/store/AndroidManifest.xml'
     }
 }
 

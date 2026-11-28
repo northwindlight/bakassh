@@ -60,6 +60,11 @@ final class SessionSwitcher {
         LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 56));
         addLp.topMargin = dp(context, 12);
         box.addView(add, addLp);
+        MaterialButton closeAll = new MaterialButton(context, null,
+                android.R.attr.borderlessButtonStyle);
+        closeAll.setText(R.string.sessions_close_all);
+        closeAll.setOnClickListener(v -> confirmCloseAll(context, service));
+        box.addView(closeAll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 48)));
         Map<String, TextView> labels = new HashMap<>();
         Runnable refresh = () -> {
             List<TerminalSession> sessions = service.sessions();
@@ -124,6 +129,16 @@ final class SessionSwitcher {
                 .setMessage(session.endpoint + " 的连接会断开。")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("关闭会话", (d, w) -> service.close(session.id)).show();
+    }
+
+    static void confirmCloseAll(Context context, SessionService service) {
+        int active = service.activeCount();
+        if (active == 0) { service.closeAll(); return; }
+        new MaterialAlertDialogBuilder(context).setTitle(R.string.sessions_close_all)
+                .setMessage(context.getString(R.string.sessions_close_all_message, active))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.sessions_close_all, (d, w) -> service.closeAll())
+                .show();
     }
 
     private static void rename(Context context, SessionService service, TerminalSession session) {

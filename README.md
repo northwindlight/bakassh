@@ -107,6 +107,19 @@ gradle assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
+树莓派本机使用 Debian 的 AOSP 14 aapt2，请为上述 Gradle 命令加上
+`-Pandroid.aapt2FromMavenOverride=/usr/bin/aapt2`。
+
+商店候选构建需要官方 aapt2 和 Android SDK Platform 36。
+
+```bash
+gradle -PstoreBuild :app:bundleRelease :app:assembleRelease :app:lintRelease
+```
+
+应用的「设置 → 关于 → 隐私政策」可以离线阅读正文。如果已有公开政策页，可传入
+`-PprivacyPolicyUrl=https://example.com/privacy`，在同一对话框添加网页入口。构建产出的 AAB 和 APK 需要由发行方使用商店签名配置签署。常规 `assembleRelease`
+仍使用旧签名配置，可为既有安装提供更新。
+
 树莓派等低配机器可交给 GitHub Actions（`.github/workflows/android.yml`）：每次推送构建并在模拟器中截图，
 日志与截图推送到 `ci-results` 分支；推送 `v*` 标签时用仓库 secret `DEBUG_KEYSTORE_BASE64` 签名，
 核对证书与上一版一致后发布 prerelease。
@@ -153,7 +166,7 @@ app/src/main/assets/fonts/          渲染用字体
 | [libvterm](https://github.com/neovim/libvterm)（neovim 分支） | 终端仿真 | MIT |
 | [ConnectBot](https://github.com/connectbot/connectbot) v1.9.13 | 主机/公钥/known_hosts 数据层 | Apache-2.0 |
 | [JSch](https://github.com/mwiede/jsch) | SSH 传输 | BSD 风格 |
-| [eddsa](https://github.com/str4d/ed25519-java) | 原有 EdDSA 依赖 | MIT |
+| [eddsa](https://github.com/str4d/ed25519-java) | 原有 EdDSA 依赖 | CC0 1.0 |
 | Bouncy Castle bcprov | JSch 在 Android 上的 Ed25519 签名与 PKCS8 密钥派生 | MIT |
 | Cascadia Mono（Windows Terminal 默认字体） | 拉丁字形 | SIL OFL 1.1 |
 | Noto Sans Mono CJK SC | 中文与等宽网格 | SIL OFL 1.1 |

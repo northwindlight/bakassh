@@ -1,11 +1,13 @@
 package dev.northwind.bakassh;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.net.wifi.WifiManager;
 import android.os.Binder;
 import android.os.Build;
@@ -33,6 +35,7 @@ public final class SessionService extends Service implements TerminalSession.Lis
     private final java.util.HashMap<String, Host> origins = new java.util.HashMap<>();
     private final ArrayList<Listener> listeners = new ArrayList<>();
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final Runnable stopEmpty = this::stopIfEmpty;
     private final LocalBinder binder = new LocalBinder();
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
@@ -58,7 +61,7 @@ public final class SessionService extends Service implements TerminalSession.Lis
     void select(String id) {
         if (!sessions.containsKey(id) || id.equals(selectedId)) return;
         selectedId = id;
-        promote();
+        if (foreground) showNotification();
     }
     void addListener(Listener listener) { if (!listeners.contains(listener)) listeners.add(listener); }
     void removeListener(Listener listener) { listeners.remove(listener); }
@@ -77,16 +80,19 @@ public final class SessionService extends Service implements TerminalSession.Lis
     @Override public IBinder onBind(Intent intent) { return binder; }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        // Every startForegroundService call must be promoted, including an empty first start.
-        promote();
         if (intent != null && CLOSE_ALL.equals(intent.getAction())) {
-            for (TerminalSession session : sessions()) session.close();
-            sessions.clear();
-            origins.clear();
-            changed();
+            closeAll();
+            return START_NOT_STICKY;
+        }
+        // A foreground start still needs to be acknowledged if the first connection ended before delivery.
+        showNotification();
+        if (sessions.isEmpty()) {
+            main.removeCallbacks(stopEmpty);
+            main.postDelayed(stopEmpty, 10000);
+        } else if (activeCount() == 0) {
+            removeNotification();
         }
         // TCP connections cannot survive process death. Do not create a misleading empty restart.
-        if (sessions.isEmpty()) main.postDelayed(this::stopIfEmpty, 10000);
         return START_NOT_STICKY;
     }
 
@@ -108,12 +114,32 @@ public final class SessionService extends Service implements TerminalSession.Lis
 
     void close(String id) {
         TerminalSession session = sessions.remove(id);
+        if (session == null) return;
         origins.remove(id);
-        if (session != null) session.close();
+        if (id.equals(selectedId)) selectedId = null;
+        session.close();
         changed();
     }
 
+    void closeAll() {
+        clearSessions();
+        changed();
+    }
+
+    private void clearSessions() {
+        for (TerminalSession session : sessions.values()) session.close();
+        sessions.clear();
+        origins.clear();
+        selectedId = null;
+    }
+
     Host origin(String id) { return origins.get(id); }
+
+    int activeCount() {
+        int count = 0;
+        for (TerminalSession session : sessions.values()) if (session.isActive()) count++;
+        return count;
+    }
 
     /** 某台已保存主机上仍在连接或已连接的会话数。 */
     int activeCount(String hostId) {
@@ -137,6 +163,7 @@ public final class SessionService extends Service implements TerminalSession.Lis
             if (item == old) sessions.put(next.id, next);
             else if (item != next) sessions.put(item.id, item);
         }
+        if (oldId.equals(selectedId)) selectedId = next.id;
         origins.remove(oldId);
         old.close();
         changed();
@@ -164,24 +191,30 @@ public final class SessionService extends Service implements TerminalSession.Lis
     }
 
     private void changed() {
-        updateLocks();
-        if (!sessions.isEmpty()) promote();
+        main.removeCallbacks(stopEmpty);
+        boolean active = activeCount() > 0;
+        updateLocks(active);
+        if (active) showNotification();
+        else removeNotification();
         for (Listener listener : new ArrayList<>(listeners)) listener.onSessionsChanged();
         stopIfEmpty();
     }
 
     private void stopIfEmpty() {
         if (!sessions.isEmpty()) return;
-        if (foreground) stopForeground(STOP_FOREGROUND_REMOVE);
-        foreground = false;
+        removeNotification();
         stopSelf();
+    }
+
+    private void removeNotification() {
+        if (!foreground) return;
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        foreground = false;
     }
 
     @android.annotation.SuppressLint("WakelockTimeout")
     @SuppressWarnings("deprecation")
-    private void updateLocks() {
-        boolean active = false;
-        for (TerminalSession session : sessions.values()) active |= session.isActive();
+    private void updateLocks(boolean active) {
         if (active) {
             if (wakeLock == null) {
                 PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
@@ -205,7 +238,14 @@ public final class SessionService extends Service implements TerminalSession.Lis
         if (wifiLock != null) { if (wifiLock.isHeld()) wifiLock.release(); wifiLock = null; }
     }
 
-    private void promote() {
+    private void showNotification() {
+        if (foreground) {
+            if (Build.VERSION.SDK_INT < 33 ||
+                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+                getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification());
+            }
+            return;
+        }
         startForeground(NOTIFICATION_ID, notification());
         foreground = true;
     }
@@ -213,28 +253,26 @@ public final class SessionService extends Service implements TerminalSession.Lis
     private Notification notification() {
         Intent open = new Intent(this, MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        int active = 0;
-        for (TerminalSession session : sessions.values()) {
-            if (session.isActive()) active++;
+        TerminalSession selected = sessions.get(selectedId);
+        if (selected == null || !selected.isActive()) {
+            selected = null;
+            for (TerminalSession session : sessions.values()) if (session.isActive()) selected = session;
         }
-        TerminalSession selected = selected();
         if (selected != null) open.putExtra(SESSION_ID, selected.id);
         int immutable = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
         PendingIntent content = PendingIntent.getActivity(this, 0, open, immutable);
         PendingIntent close = PendingIntent.getService(this, 2,
                 new Intent(this, SessionService.class).setAction(CLOSE_ALL), immutable);
         return new NotificationCompat.Builder(this, CHANNEL)
-                .setSmallIcon(R.drawable.ic_terminal).setContentTitle(active + " 个会话运行中")
+                .setSmallIcon(R.drawable.ic_terminal).setContentTitle(getString(R.string.sessions_running, activeCount()))
                 .setContentText("点按返回终端")
                 .setContentIntent(content).setOngoing(true).setSilent(true).setOnlyAlertOnce(true)
                 .setCategory(NotificationCompat.CATEGORY_SERVICE)
-                .addAction(0, "断开全部", close).build();
+                .addAction(0, getString(R.string.sessions_close_all), close).build();
     }
 
     @Override public void onDestroy() {
-        for (TerminalSession session : sessions()) session.close();
-        sessions.clear();
-        origins.clear();
+        clearSessions();
         releaseLocks();
         listeners.clear();
         main.removeCallbacksAndMessages(null);

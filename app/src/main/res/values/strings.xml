@@ -80,7 +80,9 @@
     <string name="sessions_running">%1$d 个会话正在运行</string>
     <string name="sessions_ended">%1$d 个会话已断开</string>
     <string name="sessions_ended_suffix">" · %1$d 个已断开"</string>
-    <string name="sessions_running_action">返回终端</string>
+    <string name="sessions_running_action">管理会话</string>
+    <string name="sessions_close_all">关闭全部终端</string>
+    <string name="sessions_close_all_message">正在连接或运行的 %1$d 条 SSH 连接会断开。</string>
     <string name="host_sessions_running">%1$d 个会话运行中</string>
     <string name="settings_terminal">终端</string>
     <string name="background_settings_help">锁屏后保持连接</string>
@@ -99,6 +101,8 @@
     <string name="about_licenses">开源组件与许可</string>
     <string name="about_licenses_help">libvterm、ConnectBot、JSch 等</string>
     <string name="about_licenses_url" translatable="false">https://github.com/northwindlight/bakassh/blob/main/NOTICE-third-party.md</string>
+    <string name="about_privacy">隐私政策</string>
+    <string name="privacy_open_website">打开网页</string>
     <string name="link_copied">无法打开浏览器，已复制链接</string>
     <string name="reconnect">重新连接</string>
     <string name="close_session">关闭会话</string>

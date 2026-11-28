@@ -276,6 +276,20 @@
                     app:tint="?attr/colorOnSurfaceVariant"
                     android:contentDescription="@null" />
             </LinearLayout>
+            <TextView
+                android:id="@+id/about_privacy"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="56dp"
+                android:layout_marginBottom="8dp"
+                android:background="@drawable/bg_setting_row"
+                android:foreground="?attr/selectableItemBackground"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:padding="16dp"
+                android:text="@string/about_privacy"
+                android:textColor="?attr/colorOnSurface"
+                android:textSize="16sp" />
         </LinearLayout>
     </androidx.core.widget.NestedScrollView>
 </LinearLayout>

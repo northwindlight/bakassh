@@ -53,7 +53,8 @@ final class BackgroundSettings {
     static void openBackgroundPermission(Activity activity) {
         PowerManager power = (PowerManager) activity.getSystemService(Activity.POWER_SERVICE);
         Uri app = Uri.parse("package:" + activity.getPackageName());
-        if (!power.isIgnoringBatteryOptimizations(activity.getPackageName()) &&
+        if (activity.checkSelfPermission(Manifest.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                == PackageManager.PERMISSION_GRANTED && !power.isIgnoringBatteryOptimizations(activity.getPackageName()) &&
                 open(activity, new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).setData(app))) return;
         // Public exported Settings entry; do not try to launch ColorOS's private PowerControlActivity.
         if (open(activity, new Intent("android.settings.VIEW_ADVANCED_POWER_USAGE_DETAIL").setData(app))) return;
