@@ -35,7 +35,6 @@ public final class SessionService extends Service implements TerminalSession.Lis
     private final java.util.HashMap<String, Host> origins = new java.util.HashMap<>();
     private final ArrayList<Listener> listeners = new ArrayList<>();
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final Runnable stopEmpty = this::stopIfEmpty;
     private final LocalBinder binder = new LocalBinder();
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
@@ -61,7 +60,7 @@ public final class SessionService extends Service implements TerminalSession.Lis
     void select(String id) {
         if (!sessions.containsKey(id) || id.equals(selectedId)) return;
         selectedId = id;
-        if (foreground) showNotification();
+        if (foreground) refreshForeground(false);
     }
     void addListener(Listener listener) { if (!listeners.contains(listener)) listeners.add(listener); }
     void removeListener(Listener listener) { listeners.remove(listener); }
@@ -84,14 +83,8 @@ public final class SessionService extends Service implements TerminalSession.Lis
             closeAll();
             return START_NOT_STICKY;
         }
-        // A foreground start still needs to be acknowledged if the first connection ended before delivery.
-        showNotification();
-        if (sessions.isEmpty()) {
-            main.removeCallbacks(stopEmpty);
-            main.postDelayed(stopEmpty, 10000);
-        } else if (activeCount() == 0) {
-            removeNotification();
-        }
+        refreshForeground(true);
+        stopIfEmpty();
         // TCP connections cannot survive process death. Do not create a misleading empty restart.
         return START_NOT_STICKY;
     }
@@ -191,25 +184,39 @@ public final class SessionService extends Service implements TerminalSession.Lis
     }
 
     private void changed() {
-        main.removeCallbacks(stopEmpty);
-        boolean active = activeCount() > 0;
-        updateLocks(active);
-        if (active) showNotification();
-        else removeNotification();
+        refreshForeground(false);
         for (Listener listener : new ArrayList<>(listeners)) listener.onSessionsChanged();
         stopIfEmpty();
     }
 
     private void stopIfEmpty() {
-        if (!sessions.isEmpty()) return;
-        removeNotification();
-        stopSelf();
+        if (sessions.isEmpty()) stopSelf();
+    }
+
+    private void refreshForeground(boolean startRequested) {
+        int active = 0;
+        TerminalSession selected = null;
+        TerminalSession latest = null;
+        for (TerminalSession session : sessions.values()) {
+            if (!session.isActive()) continue;
+            active++;
+            latest = session;
+            if (session.id.equals(selectedId)) selected = session;
+        }
+        updateLocks(active > 0);
+        // A delivered startForegroundService() still needs acknowledgement after a quick failure.
+        if (startRequested || active > 0) {
+            showNotification(notification(active, selected == null ? latest : selected), startRequested);
+        }
+        if (active == 0) removeNotification();
     }
 
     private void removeNotification() {
-        if (!foreground) return;
-        stopForeground(STOP_FOREGROUND_REMOVE);
-        foreground = false;
+        if (foreground) {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            foreground = false;
+        }
+        getSystemService(NotificationManager.class).cancel(NOTIFICATION_ID);
     }
 
     @android.annotation.SuppressLint("WakelockTimeout")
@@ -238,42 +245,41 @@ public final class SessionService extends Service implements TerminalSession.Lis
         if (wifiLock != null) { if (wifiLock.isHeld()) wifiLock.release(); wifiLock = null; }
     }
 
-    private void showNotification() {
-        if (foreground) {
+    private void showNotification(Notification notification, boolean startRequested) {
+        if (foreground && !startRequested) {
             if (Build.VERSION.SDK_INT < 33 ||
                     checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
-                getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification());
+                getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification);
             }
             return;
         }
-        startForeground(NOTIFICATION_ID, notification());
+        startForeground(NOTIFICATION_ID, notification);
         foreground = true;
     }
 
-    private Notification notification() {
+    private Notification notification(int active, TerminalSession target) {
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL)
+                .setSmallIcon(R.drawable.ic_terminal).setOngoing(true).setSilent(true)
+                .setOnlyAlertOnce(true).setCategory(NotificationCompat.CATEGORY_SERVICE);
+        if (target == null) return builder.setContentTitle(getString(R.string.app_name)).build();
+
         Intent open = new Intent(this, MainActivity.class)
-                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        TerminalSession selected = sessions.get(selectedId);
-        if (selected == null || !selected.isActive()) {
-            selected = null;
-            for (TerminalSession session : sessions.values()) if (session.isActive()) selected = session;
-        }
-        if (selected != null) open.putExtra(SESSION_ID, selected.id);
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(SESSION_ID, target.id);
         int immutable = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
         PendingIntent content = PendingIntent.getActivity(this, 0, open, immutable);
         PendingIntent close = PendingIntent.getService(this, 2,
                 new Intent(this, SessionService.class).setAction(CLOSE_ALL), immutable);
-        return new NotificationCompat.Builder(this, CHANNEL)
-                .setSmallIcon(R.drawable.ic_terminal).setContentTitle(getString(R.string.sessions_running, activeCount()))
+        return builder.setContentTitle(getString(R.string.sessions_running, active))
                 .setContentText("点按返回终端")
-                .setContentIntent(content).setOngoing(true).setSilent(true).setOnlyAlertOnce(true)
-                .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                .setContentIntent(content)
                 .addAction(0, getString(R.string.sessions_close_all), close).build();
     }
 
     @Override public void onDestroy() {
         clearSessions();
         releaseLocks();
+        removeNotification();
         listeners.clear();
         main.removeCallbacksAndMessages(null);
         if (instance == this) instance = null;

@@ -171,9 +171,8 @@ public class SshTransport {
                 } catch (Exception t) {
                     if (running) status = "reader stopped: " + t;
                 } finally {
-                    disconnect();
+                    disconnect(listener, status);
                 }
-                if (status != null) listener.onStatus(status);
             }, "ssh-reader");
             reader.start();
 
@@ -215,6 +214,10 @@ public class SshTransport {
     }
 
     public void disconnect() {
+        disconnect(null, null);
+    }
+
+    private void disconnect(Listener listener, String status) {
         ChannelShell oldChannel;
         Session oldSession;
         synchronized (this) {
@@ -227,14 +230,19 @@ public class SshTransport {
             out = null;
         }
         try {
-            Thread connecting = connectingThread;
-            if (connecting != null && connecting != Thread.currentThread()) connecting.interrupt();
-            if (oldChannel != null) oldChannel.disconnect();
-        } catch (Throwable ignored) {
-        }
-        try {
-            if (oldSession != null) oldSession.disconnect();
-        } catch (Throwable ignored) {
+            // Publish the disconnect before channel cleanup can block on network I/O.
+            if (status != null) listener.onStatus(status);
+        } finally {
+            try {
+                Thread connecting = connectingThread;
+                if (connecting != null && connecting != Thread.currentThread()) connecting.interrupt();
+                if (oldChannel != null) oldChannel.disconnect();
+            } catch (Throwable ignored) {
+            }
+            try {
+                if (oldSession != null) oldSession.disconnect();
+            } catch (Throwable ignored) {
+            }
         }
     }
 }

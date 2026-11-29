@@ -237,10 +237,23 @@ def drawer():
     tap("btn_close_session_drawer")
 
 
+def wait_session_notification(visible):
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        keys = sh("cmd notification list").decode().splitlines()
+        posted = any(key.split("|")[1:3] == [PKG, "1"] for key in keys)
+        if posted == visible:
+            return
+        time.sleep(0.25)
+    raise RuntimeError(f"SSH 会话通知未{'显示' if visible else '清除'}")
+
+
 def disconnect():
     hide_ime()
+    wait_session_notification(True)
     subprocess.run(["sudo", "pkill", "-KILL", "-u", "demo"], check=False)
     find(rid="btn_session_state_reconnect", timeout=40)
+    wait_session_notification(False)
     shot("15-disconnected")
 
 

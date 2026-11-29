@@ -216,8 +216,8 @@ final class TerminalSession implements AutoCloseable {
         if (!isActive()) return;
         try { transport.write(bytes); }
         catch (Exception e) {
-            transport.disconnect();
-            end(State.FAILED, "发送失败：" + e.getMessage());
+            try { end(State.FAILED, "发送失败：" + e.getMessage()); }
+            finally { transport.disconnect(); }
         }
     }
 
