@@ -28,6 +28,36 @@ public final class FrameRegression {
         }
     }
 
+    private static void scrollbackFrames() {
+        int cols = 40, rows = 12;
+        long h = NativeTerm.create(cols, rows);
+        NativeTerm.Frame frame = new NativeTerm.Frame();
+        int[][] cache = new int[rows][cols * 5];
+        try {
+            for (int r = 0; r < 150; r++) feed(h, "\r\n历史 " + r);
+            checkFrame(h, frame, cache, true);
+            NativeTerm.scroll(h, 0, 0, 1);
+            checkFrame(h, frame, cache, false);
+            if (frame.dirtyCount() != 1) throw new AssertionError("one-row scroll repainted overlap");
+            NativeTerm.followOutput(h);
+            checkFrame(h, frame, cache, false);
+            if (frame.dirtyCount() != 1) throw new AssertionError("follow repainted overlap");
+            for (int delta : new int[] {4, -2, 3, -1, 5}) NativeTerm.scrollView(h, delta);
+            checkFrame(h, frame, cache, false);
+            feed(h, "\r\noutput while anchored");
+            NativeTerm.scrollView(h, -3);
+            checkFrame(h, frame, cache, false);
+            NativeTerm.scrollView(h, 512);
+            checkFrame(h, frame, cache, false);
+            for (int i = 0; i < 300; i++) NativeTerm.scrollView(h, (i % 2 == 0) ? -1 : 1);
+            checkFrame(h, frame, cache, false);
+            NativeTerm.followOutput(h);
+            checkFrame(h, frame, cache, false);
+        } finally {
+            NativeTerm.destroy(h);
+        }
+    }
+
     private static void movesAndLifetime() throws Exception {
         int cols = 40, rows = 12;
         long h = NativeTerm.create(cols, rows);
@@ -132,6 +162,7 @@ public final class FrameRegression {
     }
 
     public static void main(String[] args) throws Exception {
+        scrollbackFrames();
         movesAndLifetime();
         closeDuringReceive();
         System.out.println("PASS atomic frame, bidirectional region moves, detached snapshots, session isolation and stale handles");

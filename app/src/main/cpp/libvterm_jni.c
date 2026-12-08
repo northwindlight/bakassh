@@ -68,6 +68,7 @@ typedef struct {
     int dirty_rows[MAX_DAMAGE];
     int dirty_count;
     int need_full;
+    int viewport_moved;  /* legacy event readers expect full damage on scrollback */
 
     /* 搬运事件：每 8 个 int = dest(start_row,start_col,end_row,end_col) + src(...) */
     int move_ops[MAX_MOVE_OPS * 8];
@@ -105,32 +106,52 @@ static int cb_damage(VTermRect rect, void *user) {
     return 1;
 }
 
+/* Queue a full-width translation in display coordinates. Already-dirty rows
+ * have to move too, including moves accumulated before the next frame. */
+static void move_display_rows(TermCtx *t, int dest, int src, int count) {
+    if (t->need_full) return;
+    if (t->move_count == MAX_MOVE_OPS) {
+        invalidate_view(t);
+        return;
+    }
+    memmove(t->dirty + dest, t->dirty + src, (size_t) count);
+    int *o = t->move_ops + t->move_count++ * 8;
+    o[0] = dest; o[1] = 0; o[2] = dest + count; o[3] = t->cols;
+    o[4] = src;  o[5] = 0; o[6] = src + count;  o[7] = t->cols;
+}
+
 static int cb_moverect(VTermRect dest, VTermRect src, void *user) {
-    TermCtx *t = (TermCtx *) user;
+    TermCtx *t = user;
     if (t->view_offset) { invalidate_view(t); return 1; }
-    /* Dirty rows describe the old screen until this move is applied. Carry
-     * those flags with the rows, or a changed row can become a valid stale
-     * bitmap at its destination between two display frames. */
     if (dest.start_col != 0 || src.start_col != 0 ||
-            dest.end_col != t->cols || src.end_col != t->cols) {
+            dest.end_col != t->cols || src.end_col != t->cols)
         return cb_damage(dest, user);
-    }
     int count = dest.end_row - dest.start_row;
-    if (count > 0 && dest.start_row >= 0 && src.start_row >= 0 &&
-            dest.end_row <= t->rows && src.start_row + count <= t->rows) {
-        memmove(t->dirty + dest.start_row, t->dirty + src.start_row, (size_t) count);
-    }
-    if (t->need_full) return 1;
-    if (t->move_count < MAX_MOVE_OPS) {
-        int *o = t->move_ops + t->move_count * 8;
-        o[0] = dest.start_row; o[1] = dest.start_col; o[2] = dest.end_row; o[3] = dest.end_col;
-        o[4] = src.start_row;  o[5] = src.start_col;  o[6] = src.end_row;  o[7] = src.end_col;
-        t->move_count++;
-    } else {
-        t->move_count = 0;
-        t->need_full = 1;
-    }
+    if (count <= 0 || dest.start_row < 0 || src.start_row < 0 ||
+            dest.end_row > t->rows || src.start_row + count > t->rows)
+        invalidate_view(t);
+    else
+        move_display_rows(t, dest.start_row, src.start_row, count);
     return 1;
+}
+
+/* Changing only the viewport preserves every row in the overlap. History
+ * eviction, resize and screen changes still invalidate the entire frame. */
+static void set_view_offset(TermCtx *t, int offset) {
+    if (offset < 0) offset = 0;
+    if (offset > t->history_count) offset = t->history_count;
+    int delta = offset - t->view_offset;
+    if (!delta) return;
+    t->view_offset = offset;
+    t->viewport_moved = 1;
+    int exposed = abs(delta);
+    if (exposed >= t->rows) {
+        invalidate_view(t);
+        return;
+    }
+    int kept = t->rows - exposed;
+    move_display_rows(t, delta > 0 ? exposed : 0, delta > 0 ? 0 : exposed, kept);
+    memset(t->dirty + (delta > 0 ? 0 : kept), 1, (size_t) exposed);
 }
 
 static int cb_movecursor(VTermPos pos, VTermPos oldpos, int visible, void *user) {
@@ -291,6 +312,7 @@ static void collect_dirty(TermCtx *t) {
             if (t->dirty_count < MAX_DAMAGE) t->dirty_rows[t->dirty_count++] = r;
         }
         t->need_full = 0;
+        t->viewport_moved = 0;
         memset(t->dirty, 0, (size_t) t->rows);
         return;
     }
@@ -407,6 +429,10 @@ Java_dev_northwind_bakassh_NativeTerm_nativeTakeMoveOps(JNIEnv *env, jclass claz
     (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     if (!t || !out) return 0;
+    if (t->viewport_moved) {
+        invalidate_view(t);
+        t->viewport_moved = 0;
+    }
     jint cap = (*env)->GetArrayLength(env, out) / 8;
     /* A truncated move stream cannot reconstruct the final screen. */
     if (t->need_full || t->move_count > cap) {
@@ -426,6 +452,10 @@ Java_dev_northwind_bakassh_NativeTerm_nativeTakeDamageRows(JNIEnv *env, jclass c
     (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     if (!t || !out) return 0;
+    if (t->viewport_moved) {
+        invalidate_view(t);
+        t->viewport_moved = 0;
+    }
     collect_dirty(t);
     jint cap = (*env)->GetArrayLength(env, out);
     jint n = t->dirty_count < cap ? t->dirty_count : cap;
@@ -546,6 +576,7 @@ Java_dev_northwind_bakassh_NativeTerm_nativeCapture(JNIEnv *env, jclass clazz, j
     if (t) {
         t->move_count = 0;
         t->need_full = 0;
+        t->viewport_moved = 0;
         memset(t->dirty, 0, (size_t) t->rows);
     }
 }
@@ -660,10 +691,7 @@ Java_dev_northwind_bakassh_NativeTerm_nativeScroll(JNIEnv *env, jclass clazz, jl
         for (int i = 0; i < abs(lines); i++)
             vterm_keyboard_key(t->vt, lines > 0 ? VTERM_KEY_UP : VTERM_KEY_DOWN, VTERM_MOD_NONE);
     } else {
-        int offset = t->view_offset + lines;
-        if (offset < 0) offset = 0;
-        if (offset > t->history_count) offset = t->history_count;
-        if (offset != t->view_offset) { t->view_offset = offset; invalidate_view(t); }
+        set_view_offset(t, t->view_offset + lines);
     }
 }
 
@@ -678,10 +706,7 @@ Java_dev_northwind_bakassh_NativeTerm_nativeScrollView(JNIEnv *env, jclass clazz
     if (!t || !lines || t->alt_screen) return;   /* 备用屏没有回滚历史 */
     if (lines > MAX_ROWS) lines = MAX_ROWS;
     if (lines < -MAX_ROWS) lines = -MAX_ROWS;
-    int offset = t->view_offset + lines;
-    if (offset < 0) offset = 0;
-    if (offset > t->history_count) offset = t->history_count;
-    if (offset != t->view_offset) { t->view_offset = offset; invalidate_view(t); }
+    set_view_offset(t, t->view_offset + lines);
 }
 
 JNIEXPORT jboolean JNICALL
@@ -735,7 +760,7 @@ JNIEXPORT void JNICALL
 Java_dev_northwind_bakassh_NativeTerm_nativeFollowOutput(JNIEnv *env, jclass clazz, jlong h) {
     (void) env; (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
-    if (t && t->view_offset) { t->view_offset = 0; invalidate_view(t); }
+    if (t) set_view_offset(t, 0);
 }
 
 JNIEXPORT void JNICALL
