@@ -305,7 +305,7 @@ static void collect_dirty(TermCtx *t) {
 /* ---------------- JNI 导出 ---------------- */
 
 JNIEXPORT jlong JNICALL
-Java_dev_northwind_bakassh_NativeTerm_create(JNIEnv *env, jclass clazz, jint cols, jint rows) {
+Java_dev_northwind_bakassh_NativeTerm_nativeCreate(JNIEnv *env, jclass clazz, jint cols, jint rows) {
     (void) env; (void) clazz;
     if (cols < 2) cols = 2;          /* libvterm 全宽字符尾随占位要求 >=2 列 */
     if (rows < 1) rows = 1;
@@ -355,7 +355,7 @@ Java_dev_northwind_bakassh_NativeTerm_create(JNIEnv *env, jclass clazz, jint col
 }
 
 JNIEXPORT void JNICALL
-Java_dev_northwind_bakassh_NativeTerm_destroy(JNIEnv *env, jclass clazz, jlong h) {
+Java_dev_northwind_bakassh_NativeTerm_nativeDestroy(JNIEnv *env, jclass clazz, jlong h) {
     (void) env; (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     if (!t) return;
@@ -388,7 +388,7 @@ Java_dev_northwind_bakassh_NativeTerm_pushBytesRange(JNIEnv *env, jclass clazz, 
 }
 
 JNIEXPORT void JNICALL
-Java_dev_northwind_bakassh_NativeTerm_resize(JNIEnv *env, jclass clazz, jlong h, jint cols, jint rows) {
+Java_dev_northwind_bakassh_NativeTerm_nativeResize(JNIEnv *env, jclass clazz, jlong h, jint cols, jint rows) {
     (void) env; (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     if (!t) return;
@@ -403,7 +403,7 @@ Java_dev_northwind_bakassh_NativeTerm_resize(JNIEnv *env, jclass clazz, jlong h,
 
 /** 取出搬运事件：每 8 个 int 一组 [destR0,destC0,destR1,destC1, srcR0,srcC0,srcR1,srcC1] */
 JNIEXPORT jint JNICALL
-Java_dev_northwind_bakassh_NativeTerm_takeMoveOps(JNIEnv *env, jclass clazz, jlong h, jintArray out) {
+Java_dev_northwind_bakassh_NativeTerm_nativeTakeMoveOps(JNIEnv *env, jclass clazz, jlong h, jintArray out) {
     (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     if (!t || !out) return 0;
@@ -422,7 +422,7 @@ Java_dev_northwind_bakassh_NativeTerm_takeMoveOps(JNIEnv *env, jclass clazz, jlo
 
 /** 取出脏行行号，返回个数 */
 JNIEXPORT jint JNICALL
-Java_dev_northwind_bakassh_NativeTerm_takeDamageRows(JNIEnv *env, jclass clazz, jlong h, jintArray out) {
+Java_dev_northwind_bakassh_NativeTerm_nativeTakeDamageRows(JNIEnv *env, jclass clazz, jlong h, jintArray out) {
     (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     if (!t || !out) return 0;
@@ -491,13 +491,72 @@ static void fill_cell(TermCtx *t, int row, int col, jint *p) {
     p[4] = cell.width;
 }
 
+/* All buffers belong to the view. SetIntArrayRegion only copies dirty data,
+ * avoiding a whole-screen pin/copy for a one-row update. The Java caller
+ * sizes the arrays before taking the terminal's monitor. */
+JNIEXPORT void JNICALL
+Java_dev_northwind_bakassh_NativeTerm_nativeCapture(JNIEnv *env, jclass clazz, jlong h,
+        jint cols, jint rows, jboolean full, jintArray moves, jintArray dirty,
+        jintArray cells, jintArray counts, jintArray cursor) {
+    (void) clazz;
+    TermCtx *t = (TermCtx *) (intptr_t) h;
+    jint width = t && t->cols < cols ? t->cols : cols;
+    jint height = t && t->rows < rows ? t->rows : rows;
+    jint nm = 0, nd = 0, changed[MAX_ROWS], caret[9] = {0};
+    if (!t) {
+        width = height = 0;
+        full = JNI_TRUE;
+    } else {
+        full = full || t->need_full || t->cols != cols || t->rows != rows ||
+                t->move_count > (*env)->GetArrayLength(env, moves) / 8;
+        if (!full) {
+            nm = t->move_count;
+            if (nm) (*env)->SetIntArrayRegion(env, moves, 0, nm * 8, (const jint *) t->move_ops);
+        }
+        VTermPos pos;
+        vterm_state_get_cursorpos(t->state, &pos);
+        caret[0] = pos.row;
+        caret[1] = pos.col;
+        caret[2] = t->cursor_visible && !t->view_offset && pos.row >= 0 &&
+                pos.row < height && pos.col >= 0 && pos.col < width;
+        caret[3] = t->cursor_shape;
+        if (caret[2]) {
+            fill_cell(t, pos.row, pos.col, caret + 4);
+            if ((caret[4] == -1 || caret[8] == 0) && pos.col > 0)
+                fill_cell(t, pos.row, --caret[1], caret + 4);
+        }
+    }
+
+    jint packed[256 * 5];
+    for (int r = 0; r < rows; r++) {
+        if (!full && !t->dirty[r]) continue;
+        changed[nd++] = r;
+        if (r >= height) continue;
+        for (int c = 0; c < width; ) {
+            int n = width - c < 256 ? width - c : 256;
+            for (int i = 0; i < n; i++) fill_cell(t, r, c + i, packed + i * 5);
+            (*env)->SetIntArrayRegion(env, cells, (r * cols + c) * 5, n * 5, packed);
+            c += n;
+        }
+    }
+    if (nd) (*env)->SetIntArrayRegion(env, dirty, 0, nd, changed);
+    jint info[4] = {nm, nd, width, height};
+    (*env)->SetIntArrayRegion(env, counts, 0, 4, info);
+    (*env)->SetIntArrayRegion(env, cursor, 0, 9, caret);
+    if (t) {
+        t->move_count = 0;
+        t->need_full = 0;
+        memset(t->dirty, 0, (size_t) t->rows);
+    }
+}
+
 /**
  * 整行批量取格：out 每格 5 个 int [codepoint, fgRGB, bgRGB, attrs, width]。
  * 必须批量 —— 逐格调用 JNI 的话一整屏 11,704 次调用，光 JNI 开销就十几毫秒，
  * 我们费尽力气省下来的那点渲染时间会被它全吃掉。
  */
 JNIEXPORT jint JNICALL
-Java_dev_northwind_bakassh_NativeTerm_getRow(JNIEnv *env, jclass clazz, jlong h, jint row, jintArray out) {
+Java_dev_northwind_bakassh_NativeTerm_nativeGetRow(JNIEnv *env, jclass clazz, jlong h, jint row, jintArray out) {
     (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     if (!t || !out) return 0;
@@ -518,7 +577,7 @@ Java_dev_northwind_bakassh_NativeTerm_getRow(JNIEnv *env, jclass clazz, jlong h,
 
 /** 取单元格：out = [codepoint, fgRGB, bgRGB, attrs, width] */
 JNIEXPORT jint JNICALL
-Java_dev_northwind_bakassh_NativeTerm_getCell(JNIEnv *env, jclass clazz, jlong h, jint row, jint col, jintArray out) {
+Java_dev_northwind_bakassh_NativeTerm_nativeGetCell(JNIEnv *env, jclass clazz, jlong h, jint row, jint col, jintArray out) {
     (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     if (!t || !out || (*env)->GetArrayLength(env, out) < 5 ||
@@ -531,7 +590,7 @@ Java_dev_northwind_bakassh_NativeTerm_getCell(JNIEnv *env, jclass clazz, jlong h
 
 /** 取光标：out = [row, col, visible, shape] */
 JNIEXPORT void JNICALL
-Java_dev_northwind_bakassh_NativeTerm_getCursor(JNIEnv *env, jclass clazz, jlong h, jintArray out) {
+Java_dev_northwind_bakassh_NativeTerm_nativeGetCursor(JNIEnv *env, jclass clazz, jlong h, jintArray out) {
     (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     if (!t || !out || (*env)->GetArrayLength(env, out) < 4) return;
@@ -547,7 +606,7 @@ Java_dev_northwind_bakassh_NativeTerm_getCursor(JNIEnv *env, jclass clazz, jlong
 
 /** 取终端回给宿主的数据（DSR/OSC 应答），返回字节数；M1b 接到 SSH 通道 */
 JNIEXPORT jint JNICALL
-Java_dev_northwind_bakassh_NativeTerm_takeOutput(JNIEnv *env, jclass clazz, jlong h, jbyteArray out) {
+Java_dev_northwind_bakassh_NativeTerm_nativeTakeOutput(JNIEnv *env, jclass clazz, jlong h, jbyteArray out) {
     (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     if (!t || !out || t->outlen == 0) return 0;
@@ -568,7 +627,7 @@ Java_dev_northwind_bakassh_NativeTerm_takeOutput(JNIEnv *env, jclass clazz, jlon
  * 滚轮约定：button 4 = 上滚，5 = 下滚（libvterm 内部编码成 0x40/0x41）。行列是 0 基。
  */
 JNIEXPORT void JNICALL
-Java_dev_northwind_bakassh_NativeTerm_mouseMove(JNIEnv *env, jclass clazz, jlong h, jint row, jint col, jint mod) {
+Java_dev_northwind_bakassh_NativeTerm_nativeMouseMove(JNIEnv *env, jclass clazz, jlong h, jint row, jint col, jint mod) {
     (void) env; (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     if (!t) return;
@@ -577,7 +636,7 @@ Java_dev_northwind_bakassh_NativeTerm_mouseMove(JNIEnv *env, jclass clazz, jlong
 }
 
 JNIEXPORT void JNICALL
-Java_dev_northwind_bakassh_NativeTerm_mouseButton(JNIEnv *env, jclass clazz, jlong h, jint button, jboolean pressed, jint mod) {
+Java_dev_northwind_bakassh_NativeTerm_nativeMouseButton(JNIEnv *env, jclass clazz, jlong h, jint button, jboolean pressed, jint mod) {
     (void) env; (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     if (!t) return;
@@ -587,7 +646,7 @@ Java_dev_northwind_bakassh_NativeTerm_mouseButton(JNIEnv *env, jclass clazz, jlo
 
 /* Positive lines mean moving toward older text, matching a downward finger drag. */
 JNIEXPORT void JNICALL
-Java_dev_northwind_bakassh_NativeTerm_scroll(JNIEnv *env, jclass clazz, jlong h, jint row, jint col, jint lines) {
+Java_dev_northwind_bakassh_NativeTerm_nativeScroll(JNIEnv *env, jclass clazz, jlong h, jint row, jint col, jint lines) {
     (void) env; (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     if (!t || !lines) return;
@@ -613,7 +672,7 @@ Java_dev_northwind_bakassh_NativeTerm_scroll(JNIEnv *env, jclass clazz, jlong h,
  * 拖选到屏幕边缘时用它把回滚历史翻出来，鼠标模式下的 TUI（tmux/Claude Code）不会被喂滚轮事件。
  */
 JNIEXPORT void JNICALL
-Java_dev_northwind_bakassh_NativeTerm_scrollView(JNIEnv *env, jclass clazz, jlong h, jint lines) {
+Java_dev_northwind_bakassh_NativeTerm_nativeScrollView(JNIEnv *env, jclass clazz, jlong h, jint lines) {
     (void) env; (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     if (!t || !lines || t->alt_screen) return;   /* 备用屏没有回滚历史 */
@@ -626,7 +685,7 @@ Java_dev_northwind_bakassh_NativeTerm_scrollView(JNIEnv *env, jclass clazz, jlon
 }
 
 JNIEXPORT jboolean JNICALL
-Java_dev_northwind_bakassh_NativeTerm_click(JNIEnv *env, jclass clazz, jlong h, jint row, jint col) {
+Java_dev_northwind_bakassh_NativeTerm_nativeClick(JNIEnv *env, jclass clazz, jlong h, jint row, jint col) {
     (void) env; (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     if (!t || !t->mouse_mode || t->view_offset) return JNI_FALSE;
@@ -637,14 +696,14 @@ Java_dev_northwind_bakassh_NativeTerm_click(JNIEnv *env, jclass clazz, jlong h, 
 }
 
 JNIEXPORT jboolean JNICALL
-Java_dev_northwind_bakassh_NativeTerm_hasMouseTracking(JNIEnv *env, jclass clazz, jlong h) {
+Java_dev_northwind_bakassh_NativeTerm_nativeHasMouseTracking(JNIEnv *env, jclass clazz, jlong h) {
     (void) env; (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     return t && t->mouse_mode && !t->view_offset;
 }
 
 JNIEXPORT void JNICALL
-Java_dev_northwind_bakassh_NativeTerm_keyboardKey(JNIEnv *env, jclass clazz, jlong h, jint key, jint modifiers) {
+Java_dev_northwind_bakassh_NativeTerm_nativeKeyboardKey(JNIEnv *env, jclass clazz, jlong h, jint key, jint modifiers) {
     (void) env; (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     if (t && key >= VTERM_KEY_ENTER && key <= VTERM_KEY_PAGEDOWN)
@@ -652,42 +711,42 @@ Java_dev_northwind_bakassh_NativeTerm_keyboardKey(JNIEnv *env, jclass clazz, jlo
 }
 
 JNIEXPORT jint JNICALL
-Java_dev_northwind_bakassh_NativeTerm_getScrollOffset(JNIEnv *env, jclass clazz, jlong h) {
+Java_dev_northwind_bakassh_NativeTerm_nativeGetScrollOffset(JNIEnv *env, jclass clazz, jlong h) {
     (void) env; (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     return t ? t->view_offset : 0;
 }
 
 JNIEXPORT jint JNICALL
-Java_dev_northwind_bakassh_NativeTerm_getHistorySize(JNIEnv *env, jclass clazz, jlong h) {
+Java_dev_northwind_bakassh_NativeTerm_nativeGetHistorySize(JNIEnv *env, jclass clazz, jlong h) {
     (void) env; (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     return t ? t->history_count : 0;
 }
 
 JNIEXPORT jboolean JNICALL
-Java_dev_northwind_bakassh_NativeTerm_isLocalScroll(JNIEnv *env, jclass clazz, jlong h) {
+Java_dev_northwind_bakassh_NativeTerm_nativeIsLocalScroll(JNIEnv *env, jclass clazz, jlong h) {
     (void) env; (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     return t && !t->alt_screen && (!t->mouse_mode || t->view_offset);
 }
 
 JNIEXPORT void JNICALL
-Java_dev_northwind_bakassh_NativeTerm_followOutput(JNIEnv *env, jclass clazz, jlong h) {
+Java_dev_northwind_bakassh_NativeTerm_nativeFollowOutput(JNIEnv *env, jclass clazz, jlong h) {
     (void) env; (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     if (t && t->view_offset) { t->view_offset = 0; invalidate_view(t); }
 }
 
 JNIEXPORT void JNICALL
-Java_dev_northwind_bakassh_NativeTerm_startPaste(JNIEnv *env, jclass clazz, jlong h) {
+Java_dev_northwind_bakassh_NativeTerm_nativeStartPaste(JNIEnv *env, jclass clazz, jlong h) {
     (void) env; (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     if (t) vterm_keyboard_start_paste(t->vt);
 }
 
 JNIEXPORT void JNICALL
-Java_dev_northwind_bakassh_NativeTerm_endPaste(JNIEnv *env, jclass clazz, jlong h) {
+Java_dev_northwind_bakassh_NativeTerm_nativeEndPaste(JNIEnv *env, jclass clazz, jlong h) {
     (void) env; (void) clazz;
     TermCtx *t = (TermCtx *) (intptr_t) h;
     if (t) vterm_keyboard_end_paste(t->vt);

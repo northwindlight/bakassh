@@ -64,6 +64,10 @@ struct VTermScreen
 
   /* Primary and Altscreen. buffers[1] is lazily allocated as needed */
   ScreenCell *buffers[2];
+  /* Logical row -> cell offset in each contiguous allocation. A vertical
+   * scroll permutes offsets; resize/reflow writes a new identity layout. */
+  int *row_offsets[2];
+  int *active_offsets;
 
   /* buffer will == buffers[0] or buffers[1], depending on altscreen */
   ScreenCell *buffer;
@@ -86,7 +90,15 @@ static inline ScreenCell *getcell(const VTermScreen *screen, int row, int col)
     return NULL;
   if(col < 0 || col >= screen->cols)
     return NULL;
-  return screen->buffer + (screen->cols * row) + col;
+  return screen->buffer + screen->active_offsets[row] + col;
+}
+
+static int *alloc_row_offsets(VTermScreen *screen, int rows, int cols)
+{
+  int *offsets = vterm_allocator_malloc(screen->vt, sizeof(*offsets) * rows);
+  for(int row = 0; row < rows; row++)
+    offsets[row] = row * cols;
+  return offsets;
 }
 
 static ScreenCell *alloc_buffer(VTermScreen *screen, int rows, int cols)
@@ -270,6 +282,18 @@ static int moverect_internal(VTermRect dest, VTermRect src, void *user)
     init_row = dest.start_row;
     test_row = dest.end_row;
     inc_row  = +1;
+  }
+
+  if(downward && src.start_col == 0 && dest.start_col == 0 && cols == screen->cols) {
+    /* vterm_scroll_rect erases the vacated rows after moving. Preserve their
+     * storage by swapping it into the vacated positions in memmove order. */
+    int *offsets = screen->active_offsets;
+    for(int row = init_row; row != test_row; row += inc_row) {
+      int previous = offsets[row];
+      offsets[row] = offsets[row + downward];
+      offsets[row + downward] = previous;
+    }
+    return 1;
   }
 
   for(int row = init_row; row != test_row; row += inc_row)
@@ -492,6 +516,7 @@ static int settermprop(VTermProp prop, VTermValue *val, void *user)
     if(val->boolean && !screen->buffers[BUFIDX_ALTSCREEN])
       return 0;
 
+    screen->active_offsets = screen->row_offsets[val->boolean ? BUFIDX_ALTSCREEN : BUFIDX_PRIMARY];
     screen->buffer = val->boolean ? screen->buffers[BUFIDX_ALTSCREEN] : screen->buffers[BUFIDX_PRIMARY];
     /* only send a damage event on disable; because during enable there's an
      * erase that sends a damage anyway
@@ -525,10 +550,10 @@ static int bell(void *user)
 
 /* How many cells are non-blank
  * Returns the position of the first blank cell in the trailing blank end */
-static int line_popcount(ScreenCell *buffer, int row, int rows, int cols)
+static int line_popcount(const ScreenCell *line, int cols)
 {
   int col = cols - 1;
-  while(col >= 0 && buffer[row * cols + col].chars[0] == 0)
+  while(col >= 0 && line[col].chars[0] == 0)
     col--;
   return col + 1;
 }
@@ -539,6 +564,7 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
   int old_cols = screen->cols;
 
   ScreenCell *old_buffer = screen->buffers[bufidx];
+  int *old_offsets = screen->row_offsets[bufidx];
   VTermLineInfo *old_lineinfo = statefields->lineinfos[bufidx];
 
   ScreenCell *new_buffer = vterm_allocator_malloc(screen->vt, sizeof(ScreenCell) * new_rows * new_cols);
@@ -572,7 +598,7 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
       if(screen->reflow && row < (old_rows - 1) && old_lineinfo[row + 1].continuation)
         width += old_cols;
       else
-        width += line_popcount(old_buffer, row, old_rows, old_cols);
+        width += line_popcount(old_buffer + old_offsets[row], old_cols);
     }
 
     if(final_blank_row == (new_row + 1) && width == 0)
@@ -642,7 +668,7 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
 
       while(count) {
         /* TODO: This could surely be done a lot faster by memcpy()'ing the entire range */
-        new_buffer[new_row * new_cols + new_col] = old_buffer[old_row * old_cols + old_col];
+        new_buffer[new_row * new_cols + new_col] = old_buffer[old_offsets[old_row] + old_col];
 
         if(old_cursor.row == old_row && old_cursor.col == old_col)
           new_cursor.row = new_row, new_cursor.col = new_col;
@@ -765,6 +791,8 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
 
   vterm_allocator_free(screen->vt, old_buffer);
   screen->buffers[bufidx] = new_buffer;
+  vterm_allocator_free(screen->vt, old_offsets);
+  screen->row_offsets[bufidx] = alloc_row_offsets(screen, new_rows, new_cols);
 
   vterm_allocator_free(screen->vt, old_lineinfo);
   statefields->lineinfos[bufidx] = new_lineinfo;
@@ -807,6 +835,7 @@ static int resize(int new_rows, int new_cols, VTermStateFields *fields, void *us
     fields->lineinfos[BUFIDX_ALTSCREEN] = new_lineinfo;
   }
 
+  screen->active_offsets = screen->row_offsets[altscreen_active ? BUFIDX_ALTSCREEN : BUFIDX_PRIMARY];
   screen->buffer = altscreen_active ? screen->buffers[BUFIDX_ALTSCREEN] : screen->buffers[BUFIDX_PRIMARY];
 
   screen->rows = new_rows;
@@ -911,6 +940,7 @@ static VTermScreen *screen_new(VTerm *vt)
   screen->cbdata    = NULL;
   screen->callbacks_has_pushline4 = false;
 
+  screen->active_offsets = screen->row_offsets[BUFIDX_PRIMARY] = alloc_row_offsets(screen, rows, cols);
   screen->buffers[BUFIDX_PRIMARY] = alloc_buffer(screen, rows, cols);
 
   screen->buffer = screen->buffers[BUFIDX_PRIMARY];
@@ -926,8 +956,11 @@ static VTermScreen *screen_new(VTerm *vt)
 INTERNAL void vterm_screen_free(VTermScreen *screen)
 {
   vterm_allocator_free(screen->vt, screen->buffers[BUFIDX_PRIMARY]);
-  if(screen->buffers[BUFIDX_ALTSCREEN])
+  vterm_allocator_free(screen->vt, screen->row_offsets[BUFIDX_PRIMARY]);
+  if(screen->buffers[BUFIDX_ALTSCREEN]) {
     vterm_allocator_free(screen->vt, screen->buffers[BUFIDX_ALTSCREEN]);
+    vterm_allocator_free(screen->vt, screen->row_offsets[BUFIDX_ALTSCREEN]);
+  }
 
   vterm_allocator_free(screen->vt, screen->sb_buffer);
 
@@ -1081,6 +1114,7 @@ void vterm_screen_enable_altscreen(VTermScreen *screen, int altscreen)
     int rows, cols;
     vterm_get_size(screen->vt, &rows, &cols);
 
+    screen->row_offsets[BUFIDX_ALTSCREEN] = alloc_row_offsets(screen, rows, cols);
     screen->buffers[BUFIDX_ALTSCREEN] = alloc_buffer(screen, rows, cols);
   }
 }

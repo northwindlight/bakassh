@@ -10,7 +10,6 @@ import android.os.Trace;
 import android.util.Log;
 import android.view.View;
 
-import java.util.Arrays;
 import java.util.Locale;
 
 /**
@@ -31,7 +30,6 @@ public class TerminalView extends View {
     private static final String TAG = "sshterm-view";
 
     /** 位图槽位比屏幕行多留一些，滚动时进出的行可以复用槽位。 */
-    private static final int SLOT_EXTRA = 64;
     /**
      * 字形位图相对单元格向外多留的像素（见 glyphPad）。
      * Cascadia Mono 的制表符/块元素是「故意画到格子外面」的：─ 左右各溢出 0.05em，
@@ -58,19 +56,9 @@ public class TerminalView extends View {
 
     // 行位图缓存
     private Bitmap[] slots;
-    private boolean[] slotValid;
-    private int[] screenToSlot;   // 长度 rows
-    private int[] tmpMap;
-    private int slotCount, rowBitmapH;
-    private int[] freeStack;
-    private int freeTop;
-
-    // JNI 批量缓冲
-    private int[] rowBuf;         // 每行 cols*5
-    private int[] cellOne = new int[5];
-    private int[] cursorOut = new int[4];
-    private int[] moveOps = new int[8 * 128];
-    private int[] damageRows = new int[512];
+    private int rowBitmapH;
+    private final NativeTerm.Frame frame = new NativeTerm.Frame();
+    private boolean fullFrame = true;
 
     // 统计（可复核：写进日志）
     private int frameCount;
@@ -127,11 +115,6 @@ public class TerminalView extends View {
         // 占位值：真正的网格在 onSizeChanged 里由字号算出来
         cols = 80;
         rows = 24;
-        slotCount = rows + SLOT_EXTRA;
-        screenToSlot = new int[rows];
-        tmpMap = new int[rows];
-        Arrays.fill(screenToSlot, -1);
-
         selPaint.setColor(0x5533AAFF);
 
         scaleDetector = new android.view.ScaleGestureDetector(context,
@@ -435,9 +418,9 @@ public class TerminalView extends View {
     /** 把当前可见行按绝对行号补进选区（已经取过的行保持快照，不被远端输出改写）。 */
     private void syncSelectionRows() {
         if (selection == null || handle == 0) return;
-        int base = viewOffset();
         int[] cellBuf = new int[cols * 5];
-        synchronized (NativeTerm.class) {
+        synchronized (NativeTerm.lockFor(handle)) {
+            int base = viewOffset();
             for (int r = 0; r < rows; r++) {
                 int absolute = r - base;
                 if (selection.has(absolute)) continue;
@@ -820,7 +803,6 @@ public class TerminalView extends View {
     private void rebuildRowCache() {
         clearGlyphCache();        // 字号/网格变了，旧字形位图作废
         glyphCount = 0;
-        slotCount = rows + SLOT_EXTRA;
         rowBitmapH = (int) Math.ceil(cellH);
         // Geometric changes end the frozen selection before rebuilding caches.
         clearSelection();
@@ -829,123 +811,20 @@ public class TerminalView extends View {
         if (slots != null) {
             for (Bitmap b : slots) if (b != null) b.recycle();
         }
-        slots = new Bitmap[slotCount];
-        slotValid = new boolean[slotCount];
-        /* freeStack 必须能装下全部槽位（slotCount = rows + SLOT_EXTRA）。
-         * 之前按 SLOT_EXTRA+8 分配，行数一多就写出界 —— 崩在 onSizeChanged，表现为黑屏打不开。 */
-        freeStack = new int[slotCount];
-        freeTop = 0;
-        for (int i = slotCount - 1; i >= 0; i--) freeStack[freeTop++] = i;
-        screenToSlot = new int[rows];
-        tmpMap = new int[rows];
-        Arrays.fill(screenToSlot, -1);
-        rowBuf = null;
+        slots = new Bitmap[rows];
         invalidateAllRows();
 
         bitmapGeometryDirty = false;
         String msg = "GEOM view=" + getWidth() + "x" + getHeight() + " " + getGridInfo()
-                + " slots=" + slotCount
-                + " cache_MB=" + (getWidth() * rowBitmapH * 4L * slotCount / 1024 / 1024);
+                + " slots=" + rows
+                + " cache_MB=" + (getWidth() * rowBitmapH * 4L * rows / 1024 / 1024);
         Log.i(TAG, msg);
         try { MainActivity.out((android.app.Activity) getContext(), msg); } catch (Throwable ignored) {}
 
     }
 
     private void invalidateAllRows() {
-        if (screenToSlot == null) return;
-        for (int r = 0; r < rows; r++) {
-            if (screenToSlot[r] >= 0) slotValid[screenToSlot[r]] = false;
-        }
-    }
-
-    // ---------------- 槽位管理 ----------------
-
-    private int allocSlot() {
-        if (freeTop == 0) return -1;
-        return freeStack[--freeTop];
-    }
-
-    private void releaseSlot(int slot) {
-        if (slot < 0) return;
-        if (freeTop < freeStack.length) freeStack[freeTop++] = slot;
-    }
-
-    private boolean slotReferenced(int slot) {
-        for (int r = 0; r < rows; r++) if (screenToSlot[r] == slot) return true;
-        return false;
-    }
-
-    /**
-     * 搬运事件：把 src 行的槽位交给 dest 行（像素一个字节都不动），
-     * 然后释放不再被引用的槽位、给新暴露的行分配新槽位并标脏。
-     */
-    private void applyMove(int[] op, int off) {
-        int dR0 = op[off], dC0 = op[off + 1], dR1 = op[off + 2], dC1 = op[off + 3];
-        int sR0 = op[off + 4], sC0 = op[off + 5], sR1 = op[off + 6], sC1 = op[off + 7];
-        boolean wholeRow = (dC0 == 0 && dC1 >= cols && sC0 == 0 && sC1 >= cols);
-
-        if (!wholeRow) {
-            // 带列的局部搬运：保守，把涉及的行标脏（仍然远好于整屏重画）
-            for (int r = Math.max(0, dR0); r < dR1 && r < rows; r++) {
-                int s = screenToSlot[r];
-                if (s >= 0) slotValid[s] = false;
-            }
-            return;
-        }
-
-        System.arraycopy(screenToSlot, 0, tmpMap, 0, rows);
-
-        /*
-         * 关键：先把整个 dest 区间清成「无槽位」，再搬。
-         * 之前我直接在旧映射上覆盖，导致两类错误：
-         *   (a) dest 里没有被 src 覆盖的“新暴露行”仍指向旧槽位 → 显示旧内容；
-         *   (b) 某些槽位被两行同时引用（别名）→ 整屏所有行显示同一行内容（实测就是这个症状：
-         *       80 行全是“第 223 行”）。下面还会做一次去重兜底。
-         */
-        for (int r = Math.max(0, dR0); r < dR1 && r < rows; r++) tmpMap[r] = -1;
-
-        int n = Math.min(dR1 - dR0, sR1 - sR0);
-        for (int i = 0; i < n; i++) {
-            int d = dR0 + i, s = sR0 + i;
-            if (d >= 0 && d < rows && s >= 0 && s < rows) tmpMap[d] = screenToSlot[s];
-        }
-
-        // 释放不再被任何行引用的旧槽位
-        for (int r = 0; r < rows; r++) {
-            int old = screenToSlot[r];
-            if (old >= 0 && old != tmpMap[r] && !referencedIn(tmpMap, old)) releaseSlot(old);
-        }
-
-        // 新暴露的行：分配新槽位并标脏（会从当前内容重新光栅化）
-        for (int r = Math.max(0, dR0); r < dR1 && r < rows; r++) {
-            if (tmpMap[r] < 0) {
-                int s = allocSlot();
-                if (s < 0) { Arrays.fill(tmpMap, -1); invalidateAllRows(); break; }
-                tmpMap[r] = s;
-                slotValid[s] = false;
-            }
-        }
-
-        // 去重兜底：同一槽位被多行引用时，给后面的行换一个新槽位（避免别名）
-        for (int r = 0; r < rows; r++) {
-            int s = tmpMap[r];
-            if (s < 0) continue;
-            for (int q = 0; q < r; q++) {
-                if (tmpMap[q] == s) {
-                    int ns = allocSlot();
-                    if (ns >= 0) { tmpMap[r] = ns; slotValid[ns] = false; }
-                    else { tmpMap[r] = -1; }
-                    break;
-                }
-            }
-        }
-
-        System.arraycopy(tmpMap, 0, screenToSlot, 0, rows);
-    }
-
-    private boolean referencedIn(int[] map, int slot) {
-        for (int r = 0; r < rows; r++) if (map[r] == slot) return true;
-        return false;
+        fullFrame = true;
     }
 
     // ---------------- 绘制 ----------------
@@ -980,75 +859,73 @@ public class TerminalView extends View {
     private void drawLiveText(Canvas canvas) {
         long startNs = System.nanoTime();
         canvas.drawColor(defaultBg);
-        ensureRowBuf();
+
         if (liveRun.length < cols * 2) liveRun = new char[cols * 2];
         textPaint.setUnderlineText(false);
         textPaint.setStrikeThruText(false);
-        synchronized (NativeTerm.class) {
-            // The bitmap cache will be rebuilt at the final geometry.
-            NativeTerm.takeMoveOps(handle, moveOps);
-            NativeTerm.takeDamageRows(handle, damageRows);
-            for (int row = 0; row < rows; row++) {
-                int n = NativeTerm.getRow(handle, row, rowBuf);
-                float y = row * cellH;
-                for (int col = 0; col < n; ) {
-                    int bg = rowBuf[col * 5 + 2], end = col + 1;
-                    while (end < n && rowBuf[end * 5 + 2] == bg) end++;
-                    rowBgPaint.setColor(bg | 0xff000000);
-                    canvas.drawRect(BlockElements.edge(0f, col, 1, 0f, cellW), BlockElements.edge(0f, row, 1, 0f, cellH),
-                            BlockElements.edge(0f, end, 1, 0f, cellW), BlockElements.edge(0f, row, 1, 8f, cellH), rowBgPaint);
-                    col = end;
-                }
-                for (int col = 0; col < n; ) {
-                    int base = col * 5, width = rowBuf[base + 4];
-                    if (width <= 0 || rowBuf[base] == -1) { col++; continue; }
-                    int cp = sanitizeCp(rowBuf[base]);
-                    if (cp == ' ') { col += width; continue; }
-                    if (BlockElements.handles(cp)) {
-                        drawBlock(canvas, cp, col, width, rowBuf[base + 1], row, cellH);
-                        col += width;
-                        continue;
-                    }
-                    int fg = rowBuf[base + 1], style = rowBuf[base + 3] & 5;
-                    int variant = (width >= 2 ? 2 : 0) | (style & 1);
-                    float advance = naturalAdvance(cp, variant);
-                    float scale = Math.min(1f, width * cellW * 100f / (advance * fontPx));
-                    boolean fillsCell = Math.abs(advance * fontPx * scale / 100f - width * cellW) < 0.01f;
-                    int end = col, chars = 0;
-                    while (end < n) {
-                        int p = end * 5;
-                        if (rowBuf[p + 4] != width || rowBuf[p + 1] != fg ||
-                                (rowBuf[p + 3] & 5) != style || rowBuf[p] == -1) break;
-                        int next = sanitizeCp(rowBuf[p]);
-                        if (BlockElements.handles(next)) break;
-                        if (Math.abs(naturalAdvance(next, variant) - advance) > 0.001f) break;
-                        chars += Character.toChars(next, liveRun, chars);
-                        end += width;
-                        if (!fillsCell) break;
-                    }
-                    textPaint.setTypeface(liveTypeface(variant));
-                    textPaint.setTextSize(fontPx);
-                    textPaint.setTextScaleX(scale);
-                    textPaint.setFakeBoldText(false);
-                    textPaint.setTextSkewX((style & 4) != 0 ? -0.25f : 0f);
-                    textPaint.setColor(fg | 0xff000000);
-                    canvas.drawText(liveRun, 0, chars, col * cellW, y + baseline, textPaint);
-                    col = end;
-                }
-                for (int col = 0; col < n; ) {
-                    int p = col * 5, width = rowBuf[p + 4], attrs = rowBuf[p + 3];
-                    if (width <= 0 || rowBuf[p] == -1) { col++; continue; }
-                    decoPaint.setColor(rowBuf[p + 1] | 0xff000000);
-                    float stroke = Math.max(1f, fontPx / 18f);
-                    if ((attrs & 2) != 0) canvas.drawRect(col * cellW, y + baseline + stroke,
-                            (col + width) * cellW, y + baseline + stroke * 2f, decoPaint);
-                    if ((attrs & 32) != 0) canvas.drawRect(col * cellW, y + baseline - fontPx * 0.3f,
-                            (col + width) * cellW, y + baseline - fontPx * 0.3f + stroke, decoPaint);
-                    col += width;
-                }
+        frame.capture(handle, cols, rows, true);
+        fullFrame = true; // steady-state bitmaps were not updated during the pinch
+        for (int row = 0; row < rows; row++) {
+            int n = frame.columnsAt(row);
+            int start = row * cols * 5;
+            float y = row * cellH;
+            for (int col = 0; col < n; ) {
+                int bg = frame.cells[start + col * 5 + 2], end = col + 1;
+                while (end < n && frame.cells[start + end * 5 + 2] == bg) end++;
+                rowBgPaint.setColor(bg | 0xff000000);
+                canvas.drawRect(BlockElements.edge(0f, col, 1, 0f, cellW), BlockElements.edge(0f, row, 1, 0f, cellH),
+                        BlockElements.edge(0f, end, 1, 0f, cellW), BlockElements.edge(0f, row, 1, 8f, cellH), rowBgPaint);
+                col = end;
             }
-            drawCursor(canvas);
+            for (int col = 0; col < n; ) {
+                int base = col * 5, width = frame.cells[start + base + 4];
+                if (width <= 0 || frame.cells[start + base] == -1) { col++; continue; }
+                int cp = sanitizeCp(frame.cells[start + base]);
+                if (cp == ' ') { col += width; continue; }
+                if (BlockElements.handles(cp)) {
+                    drawBlock(canvas, cp, col, width, frame.cells[start + base + 1], row, cellH);
+                    col += width;
+                    continue;
+                }
+                int fg = frame.cells[start + base + 1], style = frame.cells[start + base + 3] & 5;
+                int variant = (width >= 2 ? 2 : 0) | (style & 1);
+                float advance = naturalAdvance(cp, variant);
+                float scale = Math.min(1f, width * cellW * 100f / (advance * fontPx));
+                boolean fillsCell = Math.abs(advance * fontPx * scale / 100f - width * cellW) < 0.01f;
+                int end = col, chars = 0;
+                while (end < n) {
+                    int p = end * 5;
+                    if (frame.cells[start + p + 4] != width || frame.cells[start + p + 1] != fg ||
+                            (frame.cells[start + p + 3] & 5) != style || frame.cells[start + p] == -1) break;
+                    int next = sanitizeCp(frame.cells[start + p]);
+                    if (BlockElements.handles(next)) break;
+                    if (Math.abs(naturalAdvance(next, variant) - advance) > 0.001f) break;
+                    chars += Character.toChars(next, liveRun, chars);
+                    end += width;
+                    if (!fillsCell) break;
+                }
+                textPaint.setTypeface(liveTypeface(variant));
+                textPaint.setTextSize(fontPx);
+                textPaint.setTextScaleX(scale);
+                textPaint.setFakeBoldText(false);
+                textPaint.setTextSkewX((style & 4) != 0 ? -0.25f : 0f);
+                textPaint.setColor(fg | 0xff000000);
+                canvas.drawText(liveRun, 0, chars, col * cellW, y + baseline, textPaint);
+                col = end;
+            }
+            for (int col = 0; col < n; ) {
+                int p = col * 5, width = frame.cells[start + p + 4], attrs = frame.cells[start + p + 3];
+                if (width <= 0 || frame.cells[start + p] == -1) { col++; continue; }
+                decoPaint.setColor(frame.cells[start + p + 1] | 0xff000000);
+                float stroke = Math.max(1f, fontPx / 18f);
+                if ((attrs & 2) != 0) canvas.drawRect(col * cellW, y + baseline + stroke,
+                        (col + width) * cellW, y + baseline + stroke * 2f, decoPaint);
+                if ((attrs & 32) != 0) canvas.drawRect(col * cellW, y + baseline - fontPx * 0.3f,
+                        (col + width) * cellW, y + baseline - fontPx * 0.3f + stroke, decoPaint);
+                col += width;
+            }
         }
+        drawCursor(canvas);
         frameCount++;
         framesSinceLog++;
         accDrawNs += System.nanoTime() - startNs;
@@ -1057,7 +934,7 @@ public class TerminalView extends View {
 
     @Override
     protected void onDraw(Canvas canvas) {
-        if (handle == 0 || slots == null || slotValid == null || screenToSlot == null) {
+        if (handle == 0 || slots == null) {
             canvas.drawColor(defaultBg);
             return;
         }
@@ -1083,73 +960,30 @@ public class TerminalView extends View {
             }
         } catch (Throwable t) {
             // 渲染期异常不能把 app 打死：打日志、下一帧再试。
-            // 注意只在首次异常时清空缓存：每帧都清会把行缓存彻底废掉（一次异常就退化成整屏重画）。
             renderErrors++;
             if (renderErrors < 6) Log.e(TAG, "onDraw exception #" + renderErrors, t);
-            if (renderErrors == 1) {
-                for (int i = 0; i < slotCount; i++) slotValid[i] = false;
-            }
+            fullFrame = true;
         } finally {
             Trace.endSection();
         }
     }
 
     private void drawFrame(Canvas canvas) {
-        synchronized (NativeTerm.class) {
-            Trace.beginSection("bakaSSH.drawFrameLocked");
-            try {
-                drawFrameLocked(canvas);
-            } finally {
-                Trace.endSection();
-            }
-        }
-    }
-
-    private void drawFrameLocked(Canvas canvas) {
         long t0 = System.nanoTime();
-        ensureRowBuf();
-
-        // 1) 搬运：只改映射
-        Trace.beginSection("bakaSSH.applyMove");
+        Trace.beginSection("bakaSSH.snapshot");
         try {
-            if (moveOps.length < 8) moveOps = new int[8 * 128];
-            int nm = NativeTerm.takeMoveOps(handle, moveOps);
-            for (int i = 0; i < nm; i++) applyMove(moveOps, i * 8);
+            frame.capture(handle, cols, rows, fullFrame);
+            fullFrame = false;
         } finally {
             Trace.endSection();
         }
 
-        // 2) 脏行 → 槽位失效
-        if (damageRows.length < rows) damageRows = new int[rows * 2];
-        int nd = NativeTerm.takeDamageRows(handle, damageRows);
-        for (int i = 0; i < nd; i++) {
-            int r = damageRows[i];
-            if (r >= 0 && r < rows) {
-                int s = screenToSlot[r];
-                if (s < 0) { s = allocSlot(); screenToSlot[r] = s; }
-                if (s >= 0) slotValid[s] = false;
-            }
-        }
-
-        // 3) 只重光栅化失效的槽位
+        frame.applyMoves(slots);
         long r0 = System.nanoTime();
-        int rasterized = 0;
+        int rasterized = frame.dirtyCount();
         Trace.beginSection("bakaSSH.rasterizeRows");
         try {
-            for (int r = 0; r < rows; r++) {
-                int s = screenToSlot[r];
-                if (s < 0) {
-                    s = allocSlot();
-                    if (s < 0) continue;
-                    screenToSlot[r] = s;
-                    slotValid[s] = false;
-                }
-                if (!slotValid[s]) {
-                    rasterizeRow(r, s);
-                    slotValid[s] = true;
-                    rasterized++;
-                }
-            }
+            for (int i = 0; i < rasterized; i++) rasterizeRow(frame.dirty[i]);
         } finally {
             Trace.endSection();
         }
@@ -1160,8 +994,7 @@ public class TerminalView extends View {
         long b0 = System.nanoTime();
         float y = 0f;
         for (int r = 0; r < rows; r++) {
-            int s = screenToSlot[r];
-            Bitmap b = (s >= 0) ? slots[s] : null;
+            Bitmap b = slots[r];
             if (b != null) canvas.drawBitmap(b, 0f, y, null);
             y += cellH;
         }
@@ -1195,21 +1028,17 @@ public class TerminalView extends View {
         accRasterNs = 0;
     }
 
-    private void ensureRowBuf() {
-        int need = cols * 5;
-        if (rowBuf == null || rowBuf.length < need) rowBuf = new int[need];
-    }
-
     /** 把一行光栅化进槽位位图：按 (样式,宽度) 分组，每组一次 drawText（不做逐格测量）。 */
-    private void rasterizeRow(int row, int slot) {
-        Bitmap b = slots[slot];
+    private void rasterizeRow(int row) {
+        Bitmap b = slots[row];
         if (b == null || b.getWidth() != getWidth()) {
             if (b != null) b.recycle();
             b = Bitmap.createBitmap(Math.max(1, getWidth()), Math.max(1, rowBitmapH), Bitmap.Config.ARGB_8888);
-            slots[slot] = b;
+            slots[row] = b;
         }
         Canvas c = new Canvas(b);
-        int n = NativeTerm.getRow(handle, row, rowBuf);
+        int n = frame.columnsAt(row);
+        int start = row * cols * 5;
         if (n <= 0) { c.drawColor(defaultBg); return; }
 
         // --- 临时埋点：搞清为什么整屏是黑的 ---
@@ -1221,11 +1050,11 @@ public class TerminalView extends View {
                     + " baseline=" + String.format(Locale.US, "%.2f", baseline) + " cells:");
             for (int i = 0; i < Math.min(6, n); i++) {
                 int q = i * 5;
-                sb.append(" [cp=").append(rowBuf[q])
-                  .append(" fg=").append(Integer.toHexString(rowBuf[q + 1]))
-                  .append(" bg=").append(Integer.toHexString(rowBuf[q + 2]))
-                  .append(" at=").append(rowBuf[q + 3])
-                  .append(" w=").append(rowBuf[q + 4]).append("]");
+                sb.append(" [cp=").append(frame.cells[start + q])
+                  .append(" fg=").append(Integer.toHexString(frame.cells[start + q + 1]))
+                  .append(" bg=").append(Integer.toHexString(frame.cells[start + q + 2]))
+                  .append(" at=").append(frame.cells[start + q + 3])
+                  .append(" w=").append(frame.cells[start + q + 4]).append("]");
             }
             try { MainActivity.out((android.app.Activity) getContext(), sb.toString()); } catch (Throwable ignored) {}
         }
@@ -1235,11 +1064,11 @@ public class TerminalView extends View {
          * 逐格「背景、前景」交替时，下一格的背景会盖住上一格前景的最后一列像素，
          * 在小数格宽下就是方块元素之间的一条暗缝。
          */
-        int rowBg = rowBuf[2];
+        int rowBg = frame.cells[start + 2];
         c.drawColor(rowBg | 0xFF000000);
         for (int col = 0; col < n; ) {
-            int bg = rowBuf[col * 5 + 2], end = col + 1;
-            while (end < n && rowBuf[end * 5 + 2] == bg) end++;
+            int bg = frame.cells[start + col * 5 + 2], end = col + 1;
+            while (end < n && frame.cells[start + end * 5 + 2] == bg) end++;
             if (bg != rowBg) paintSegmentBg(c, col, end, bg);
             col = end;
         }
@@ -1247,11 +1076,11 @@ public class TerminalView extends View {
         int col = 0;
         while (col < n) {
             int base = col * 5;
-            int fg = rowBuf[base + 1];
-            int attrs = rowBuf[base + 3];
-            int width = rowBuf[base + 4];
+            int fg = frame.cells[start + base + 1];
+            int attrs = frame.cells[start + base + 3];
+            int width = frame.cells[start + base + 4];
             if (width <= 0) { col++; continue; }   // 全宽字符的尾随占位格，跳过
-            int cp = sanitizeCp(rowBuf[base]);
+            int cp = sanitizeCp(frame.cells[start + base]);
 
             // 方块元素按整数格子边界画矩形；其余字符用位图字体，位置只由列号决定
             if (BlockElements.handles(cp)) {
@@ -1358,30 +1187,22 @@ public class TerminalView extends View {
     }
 
     private void drawCursor(Canvas canvas) {
-        NativeTerm.getCursor(handle, cursorOut);
-        if (cursorOut[2] == 0) return;
-        int r = cursorOut[0], ccol = cursorOut[1];
-        if (r < 0 || r >= rows || ccol < 0 || ccol >= cols) return;
-        NativeTerm.getCell(handle, r, ccol, cellOne);
-        // A cursor may point at the trailing cell of a double-width glyph.
-        if ((cellOne[0] == -1 || cellOne[4] == 0) && ccol > 0) {
-            ccol--;
-            NativeTerm.getCell(handle, r, ccol, cellOne);
-        }
-        int width = Math.max(1, Math.min(2, cellOne[4]));
+        if (frame.cursor[2] == 0) return;
+        int r = frame.cursor[0], ccol = frame.cursor[1];
+        int width = Math.max(1, Math.min(2, frame.cursor[8]));
         float x = ccol * cellW;
         float y = r * cellH;
         cursorPaint.setStyle(Paint.Style.FILL);
         canvas.drawRect(x, y, x + width * cellW, y + cellH, cursorPaint);
-        int cp = sanitizeCp(cellOne[0]);
+        int cp = sanitizeCp(frame.cursor[4]);
         if (BlockElements.handles(cp)) {
             drawBlock(canvas, cp, ccol, width, 0xFF101014, r, cellH);
         } else if (cp != ' ') {
-            boolean bold = (cellOne[3] & 1) != 0;
+            boolean bold = (frame.cursor[7] & 1) != 0;
             textPaint.setTypeface(width >= 2 ? (bold ? cjkTfBold : cjkTf) : (bold ? latinTfBold : latinTf));
             textPaint.setTextSize(fontPx);
             textPaint.setFakeBoldText(false);
-            textPaint.setTextSkewX((cellOne[3] & 4) != 0 ? -0.25f : 0f);
+            textPaint.setTextSkewX((frame.cursor[7] & 4) != 0 ? -0.25f : 0f);
             textPaint.setTextScaleX(1f);
             textPaint.setColor(0xFF101014);
             int chars = Character.toChars(cp, cpBuf, 0);
@@ -1402,7 +1223,7 @@ public class TerminalView extends View {
         removeCallbacks(longPress);
         touchPressed = false;
         clearSelection();
-        synchronized (NativeTerm.class) {
+        synchronized (NativeTerm.lockFor(handle)) {
             if (handle != 0) {
                 if (ownsNative) NativeTerm.destroy(handle);
                 handle = 0;

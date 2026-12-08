@@ -25,6 +25,7 @@ final class TerminalSession implements AutoCloseable {
     private final PendingResize pendingResize = new PendingResize();
     private final ScheduledExecutorService writer;
     private Thread connector;
+    final NativeTerm terminalLock;
     private long handle;
     private int cols, rows;
     private volatile State state = State.CONNECTING;
@@ -44,6 +45,7 @@ final class TerminalSession implements AutoCloseable {
         this.listener = listener;
         handle = NativeTerm.create(cols, rows);
         if (handle == 0) throw new IllegalStateException("无法创建终端");
+        terminalLock = NativeTerm.lockFor(handle);
         writer = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread thread = new Thread(r, "ssh-writer-" + id);
             thread.setDaemon(true);
@@ -51,7 +53,7 @@ final class TerminalSession implements AutoCloseable {
         });
     }
 
-    long handle() { synchronized (NativeTerm.class) { return handle; } }
+    long handle() { synchronized (terminalLock) { return handle; } }
     State state() { return state; }
     String detail() { return detail; }
     boolean isActive() { return state == State.CONNECTING || state == State.CONNECTED; }
@@ -66,13 +68,13 @@ final class TerminalSession implements AutoCloseable {
         connector = new Thread(() -> {
             try {
                 int c, r;
-                synchronized (NativeTerm.class) { c = cols; r = rows; }
+                synchronized (terminalLock) { c = cols; r = rows; }
                 transport.connect(host, port, user, authType, keyPath, passphrase, password,
                         c, r, new SshTransport.Listener() {
                             @Override public void onBytes(byte[] bytes, int len) {
                                 for (int offset = 0; offset < len; ) {
                                     int count = Math.min(NativeTerm.INPUT_CHUNK_SIZE, len - offset);
-                                    synchronized (NativeTerm.class) {
+                                    synchronized (terminalLock) {
                                         if (handle == 0 || !isActive()) return;
                                         NativeTerm.receive(handle, bytes, offset, count,
                                                 TerminalSession.this::queueBytes);
@@ -85,7 +87,7 @@ final class TerminalSession implements AutoCloseable {
                                 end(State.ENDED, status.startsWith("channel EOF") ? "会话已结束" : "连接已断开");
                             }
                         }, trustedHosts == null ? null : new HostKeyTrust(host, port, trustedHosts, this::confirmHostKey));
-                synchronized (NativeTerm.class) {
+                synchronized (terminalLock) {
                     if (state != State.CONNECTING) return;
                     state = State.CONNECTED;
                     detail = "已连接";
@@ -110,7 +112,7 @@ final class TerminalSession implements AutoCloseable {
 
     private boolean confirmHostKey(HostKeyTrust.Challenge challenge) throws InterruptedException {
         HostKeyRequest request = new HostKeyRequest(challenge);
-        synchronized (NativeTerm.class) {
+        synchronized (terminalLock) {
             if (!isActive() || Thread.currentThread().isInterrupted()) return false;
             hostKeyRequest = request;
             detail = "等待确认主机指纹";
@@ -125,7 +127,7 @@ final class TerminalSession implements AutoCloseable {
     }
 
     private void end(State next, String message) {
-        synchronized (NativeTerm.class) {
+        synchronized (terminalLock) {
             if (!isActive()) return;
             state = next;
             detail = message;
@@ -135,7 +137,7 @@ final class TerminalSession implements AutoCloseable {
     }
 
     void send(byte[] bytes) {
-        synchronized (NativeTerm.class) {
+        synchronized (terminalLock) {
             if (handle == 0 || state != State.CONNECTED) return;
             NativeTerm.followOutput(handle);
             NativeTerm.drainOutput(handle, this::queueBytes);
@@ -144,7 +146,7 @@ final class TerminalSession implements AutoCloseable {
     }
 
     void scroll(int row, int col, int lines) {
-        synchronized (NativeTerm.class) {
+        synchronized (terminalLock) {
             if (handle == 0) return;
             if (state != State.CONNECTED && !NativeTerm.isLocalScroll(handle)) return;
             NativeTerm.scroll(handle, row, col, lines);
@@ -153,7 +155,7 @@ final class TerminalSession implements AutoCloseable {
     }
 
     boolean click(int row, int col) {
-        synchronized (NativeTerm.class) {
+        synchronized (terminalLock) {
             if (handle == 0 || state != State.CONNECTED) return false;
             boolean sent = NativeTerm.click(handle, row, col);
             NativeTerm.drainOutput(handle, this::queueBytes);
@@ -162,7 +164,7 @@ final class TerminalSession implements AutoCloseable {
     }
 
     void key(int key, int modifiers) {
-        synchronized (NativeTerm.class) {
+        synchronized (terminalLock) {
             if (handle == 0 || state != State.CONNECTED) return;
             NativeTerm.followOutput(handle);
             NativeTerm.keyboardKey(handle, key, modifiers);
@@ -171,21 +173,23 @@ final class TerminalSession implements AutoCloseable {
     }
 
     void paste(String text) {
-        synchronized (NativeTerm.class) {
+        if (state != State.CONNECTED) return;
+        // Keep terminal control bytes from terminating a bracketed paste early.
+        byte[] payload = text.replace("\u001b", "").replace("\r\n", "\n").replace('\n', '\r')
+                .getBytes(StandardCharsets.UTF_8);
+        synchronized (terminalLock) {
             if (handle == 0 || state != State.CONNECTED) return;
             NativeTerm.followOutput(handle);
             NativeTerm.startPaste(handle);
             NativeTerm.drainOutput(handle, this::queueBytes);
-            // Keep terminal control bytes from terminating a bracketed paste early.
-            queueBytes(text.replace("\u001b", "").replace("\r\n", "\n").replace('\n', '\r')
-                    .getBytes(StandardCharsets.UTF_8));
+            queueBytes(payload);
             NativeTerm.endPaste(handle);
             NativeTerm.drainOutput(handle, this::queueBytes);
         }
     }
 
     void mouse(int row, int col, int button, boolean pressed) {
-        synchronized (NativeTerm.class) {
+        synchronized (terminalLock) {
             if (handle == 0 || state != State.CONNECTED) return;
             NativeTerm.mouseMove(handle, row, col, 0);
             NativeTerm.mouseButton(handle, button, pressed, 0);
@@ -194,7 +198,7 @@ final class TerminalSession implements AutoCloseable {
     }
 
     void resize(int cols, int rows) {
-        synchronized (NativeTerm.class) {
+        synchronized (terminalLock) {
             if (handle == 0 || (this.cols == cols && this.rows == rows)) return;
             this.cols = cols;
             this.rows = rows;
@@ -222,7 +226,7 @@ final class TerminalSession implements AutoCloseable {
     }
 
     @Override public void close() {
-        synchronized (NativeTerm.class) {
+        synchronized (terminalLock) {
             if (state == State.CLOSED) return;
             state = State.CLOSED;
             if (handle != 0) NativeTerm.destroy(handle);

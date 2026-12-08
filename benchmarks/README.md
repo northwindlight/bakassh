@@ -25,6 +25,19 @@ JAVA_HOME=/usr/lib/jvm/java-21-openjdk-arm64 bash tests/host/replay.sh > /tmp/re
 默认 12 帧、三种网格，共 15 项。JSONL 包含输入字节 SHA-256 与最终单元格 SHA-256。
 帧数可以显式指定；与下面 Android 默认参数比较时应使用 `bash tests/host/replay.sh 90`。
 
+## 主机并发与快照耗时
+
+在同一台机器上执行：
+
+```bash
+bash tests/host/replay.sh --contention > contention.tsv
+bash tests/host/replay.sh --frame-budget > frame-budget.tsv
+```
+
+并发测试预生成单行滚动字节，一个或四个独立终端各处理 1536 次更新。另一个线程并发读取前台终端的移动事件、脏行和光标。读端和写端各自以最大速度运行，有些读取得到空帧。输出包含总吞吐、生产者获取终端锁的等待时间、读取临界区耗时，以及各会话比对过的屏幕哈希。共跑四轮，第一轮预热。这里的更新数指终端输入更新。
+
+快照测试每次输入后立即取一帧，涵盖五种固定负载。预热 64 次，记录 256 次，报告解析加快照以及单独快照的 P50/P95/P99 毫秒数。两项均使用真实 JNI 和 libvterm。Android 绘制和上屏另用下面的基准测量。
+
 ## Android 软件 Canvas 基准
 
 在没有活动 SSH 会话的测试进程中执行。不会读取保存的主机、启动 SSH 或改写用户配置。

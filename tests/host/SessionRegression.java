@@ -17,7 +17,7 @@ public final class SessionRegression {
         session.send((text + "\n").getBytes(StandardCharsets.UTF_8));
     }
     private static String screen(TerminalSession session) {
-        synchronized (NativeTerm.class) {
+        synchronized (session.terminalLock) {
             StringBuilder text = new StringBuilder();
             int[] row = new int[120 * 5];
             for (int r = 0; r < 24; r++) {

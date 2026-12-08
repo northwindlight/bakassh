@@ -12,5 +12,15 @@ gcc -std=c11 -shared -fPIC -O2 -Wall -Wno-maybe-uninitialized \
 "$jdk_dir/bin/javac" -d "$test_dir" \
     "$root_dir/app/src/main/java/dev/northwind/bakassh/NativeTerm.java" \
     "$root_dir/benchmarks/shared/dev/northwind/bakassh/TerminalWorkload.java" \
+    "$root_dir/tests/host/ContentionBenchmark.java" \
     "$root_dir/tests/host/ReplayRegression.java"
+if [[ ${1:-} == --frame-budget ]]; then
+    "$jdk_dir/bin/javac" -cp "$test_dir" -d "$test_dir" "$root_dir/tests/host/FrameBudgetBenchmark.java"
+    "$jdk_dir/bin/java" -Djava.library.path="$test_dir" -cp "$test_dir" dev.northwind.bakassh.FrameBudgetBenchmark
+    exit
+fi
+if [[ ${1:-} == --contention ]]; then
+    "$jdk_dir/bin/java" -Djava.library.path="$test_dir" -cp "$test_dir" dev.northwind.bakassh.ContentionBenchmark
+    exit
+fi
 "$jdk_dir/bin/java" -Djava.library.path="$test_dir" -cp "$test_dir" dev.northwind.bakassh.ReplayRegression "${1:-12}"
